@@ -415,7 +415,7 @@ func TestResponsesRequestToChatCompletionsRequestToolOutputContentParts(t *testi
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := ResponsesRequestToChatCompletionsRequest(context.Background(), &dto.OpenAIResponsesRequest{
+			got, err := ResponsesRequestToChatCompletionsRequest(&dto.OpenAIResponsesRequest{
 				Model: "gpt-test",
 				Input: mustRawMessage(t, []map[string]any{
 					{"type": "function_call", "call_id": "call_1", "name": "view_image", "arguments": "{}"},
@@ -459,7 +459,7 @@ func TestResponsesRequestToChatCompletionsRequestHoistsToolOutputMediaAfterToolB
 	imageOutput := []any{map[string]any{"type": "input_image", "image_url": dataURL}}
 
 	t.Run("parallel outputs stay contiguous", func(t *testing.T) {
-		got, err := ResponsesRequestToChatCompletionsRequest(context.Background(), &dto.OpenAIResponsesRequest{
+		got, err := ResponsesRequestToChatCompletionsRequest(&dto.OpenAIResponsesRequest{
 			Model: "gpt-test",
 			Input: mustRawMessage(t, []map[string]any{
 				{"type": "function_call", "call_id": "call_1", "name": "screenshot", "arguments": "{}"},
@@ -484,7 +484,7 @@ func TestResponsesRequestToChatCompletionsRequestHoistsToolOutputMediaAfterToolB
 	})
 
 	t.Run("trailing output flushes media at end of input", func(t *testing.T) {
-		got, err := ResponsesRequestToChatCompletionsRequest(context.Background(), &dto.OpenAIResponsesRequest{
+		got, err := ResponsesRequestToChatCompletionsRequest(&dto.OpenAIResponsesRequest{
 			Model: "gpt-test",
 			Input: mustRawMessage(t, []map[string]any{
 				{"type": "function_call", "call_id": "call_1", "name": "screenshot", "arguments": "{}"},
