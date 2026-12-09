@@ -1297,3 +1297,9 @@ func TestTextQuotaSummary_ClaudeCacheOnlyUsageIsBillable(t *testing.T) {
 	}
 	assert.False(t, sEmpty.hasBillableUsage())
 }
+
+func TestInputTokenDetails_CacheCreationInputTokensTotal(t *testing.T) {
+	assert.Equal(t, 120, dto.InputTokenDetails{CacheCreationInputTokens: 120}.CacheCreationTokensTotal())
+	assert.Equal(t, 200, dto.InputTokenDetails{CacheWriteTokens: 200, CacheCreationInputTokens: 120}.CacheCreationTokensTotal())
+	assert.Equal(t, 0, dto.InputTokenDetails{CacheCreationInputTokens: -5}.CacheCreationTokensTotal())
+}
