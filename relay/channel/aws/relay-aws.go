@@ -303,10 +303,14 @@ streamLoop:
 				started = true
 			case *bedrockruntimeTypes.UnknownUnionMember:
 				fmt.Println("unknown tag:", v.Tag)
-				return types.NewError(errors.New("unknown response type"), types.ErrorCodeInvalidRequest), nil
+				respErr := types.NewError(errors.New("unknown response type"), types.ErrorCodeBadResponseBody)
+				usage, err := claude.HandleStartedStreamError(c, info, claudeInfo, started, respErr)
+				return err, usage
 			default:
 				fmt.Println("union is nil or unknown type")
-				return types.NewError(errors.New("nil or unknown response type"), types.ErrorCodeInvalidRequest), nil
+				respErr := types.NewError(errors.New("nil or unknown response type"), types.ErrorCodeBadResponseBody)
+				usage, err := claude.HandleStartedStreamError(c, info, claudeInfo, started, respErr)
+				return err, usage
 			}
 		}
 	}

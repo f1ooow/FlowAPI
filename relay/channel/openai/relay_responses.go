@@ -39,15 +39,7 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 
 	// compute usage
 	usage := dto.Usage{}
-	if responsesResponse.Usage != nil {
-		usage.PromptTokens = responsesResponse.Usage.InputTokens
-		usage.CompletionTokens = responsesResponse.Usage.OutputTokens
-		usage.TotalTokens = responsesResponse.Usage.TotalTokens
-		if responsesResponse.Usage.InputTokensDetails != nil {
-			usage.PromptTokensDetails.CachedTokens = responsesResponse.Usage.InputTokensDetails.CachedTokens
-			usage.PromptTokensDetails.CacheWriteTokens = responsesResponse.Usage.InputTokensDetails.CacheWriteTokens
-		}
-	}
+	applyResponsesUsage(&usage, responsesResponse.Usage)
 	// Count actual tool invocations from Output (not tool declarations).
 	for _, output := range responsesResponse.Output {
 		switch output.Type {
@@ -100,21 +92,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		switch streamResponse.Type {
 		case "response.completed", "response.done":
 			if streamResponse.Response != nil {
-				if streamResponse.Response.Usage != nil {
-					if streamResponse.Response.Usage.InputTokens != 0 {
-						usage.PromptTokens = streamResponse.Response.Usage.InputTokens
-					}
-					if streamResponse.Response.Usage.OutputTokens != 0 {
-						usage.CompletionTokens = streamResponse.Response.Usage.OutputTokens
-					}
-					if streamResponse.Response.Usage.TotalTokens != 0 {
-						usage.TotalTokens = streamResponse.Response.Usage.TotalTokens
-					}
-					if streamResponse.Response.Usage.InputTokensDetails != nil {
-						usage.PromptTokensDetails.CachedTokens = streamResponse.Response.Usage.InputTokensDetails.CachedTokens
-						usage.PromptTokensDetails.CacheWriteTokens = streamResponse.Response.Usage.InputTokensDetails.CacheWriteTokens
-					}
-				}
+				applyResponsesUsage(usage, streamResponse.Response.Usage)
 				if responseTextBuilder.Len() == 0 {
 					responseTextBuilder.WriteString(service.ExtractOutputTextFromResponses(streamResponse.Response))
 				}
@@ -137,8 +115,11 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				imageCommitted = true
 			}
 		case "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
-			if streamResponse.Response != nil && responseTextBuilder.Len() == 0 {
-				responseTextBuilder.WriteString(service.ExtractOutputTextFromResponses(streamResponse.Response))
+			if streamResponse.Response != nil {
+				applyResponsesUsage(usage, streamResponse.Response.Usage)
+				if responseTextBuilder.Len() == 0 {
+					responseTextBuilder.WriteString(service.ExtractOutputTextFromResponses(streamResponse.Response))
+				}
 			}
 			if !imageCommitted {
 				imageCounter.Reset()
@@ -146,6 +127,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				imageCommitted = true
 			}
 		case "response.output_text.delta", "response.function_call_arguments.delta",
+			"response.custom_tool_call_input.delta", "response.mcp_call_arguments.delta",
 			"response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.refusal.delta":
 			// Every delta kind here is generated output that upstream bills as
 			// output tokens, so all of them feed the missing-usage estimate.
@@ -200,6 +182,29 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 
 	return usage, nil
+}
+
+func applyResponsesUsage(dst, src *dto.Usage) {
+	if dst == nil || src == nil {
+		return
+	}
+	if src.InputTokens != 0 {
+		dst.PromptTokens = src.InputTokens
+	}
+	if src.OutputTokens != 0 {
+		dst.CompletionTokens = src.OutputTokens
+	}
+	if src.TotalTokens != 0 {
+		dst.TotalTokens = src.TotalTokens
+	}
+	if src.InputTokensDetails != nil {
+		dst.PromptTokensDetails.CachedTokens = src.InputTokensDetails.CachedTokens
+		dst.PromptTokensDetails.CacheWriteTokens = src.InputTokensDetails.CacheWriteTokens
+		dst.PromptTokensDetails.CacheCreationInputTokens = src.InputTokensDetails.CacheCreationInputTokens
+	}
+	if src.OutputTokensDetails != nil && src.OutputTokensDetails.ReasoningTokens > 0 {
+		dst.CompletionTokenDetails.ReasoningTokens = src.OutputTokensDetails.ReasoningTokens
+	}
 }
 
 func observeResponsesStreamOutcome(status *relaycommon.StreamStatus, event *dto.ResponsesStreamResponse) {

@@ -206,21 +206,21 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	// upstreamFailed records a response.failed / response.error event and
 	// failedUsage the usage it reported, if any.
 	upstreamFailed := false
+	clientWriteFailed := false
 	var failedUsage *dto.Usage
 
 	if info.RelayFormat == types.RelayFormatClaude && info.ClaudeConvertInfo == nil {
 		info.ClaudeConvertInfo = &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone}
 	}
 
-	// writeFailed stops the stream after a failed client write. When the client
-	// went away the upstream already produced output, so the request settles
-	// normally instead of failing; any other write error stays a server error.
+	// writeFailed stops the stream after a failed client write (context cancel,
+	// StreamWriteBudget deadline exceeded, or broken client connection). The
+	// upstream already produced output, so the request settles delivered usage
+	// normally instead of returning a 500 that would refund or auto-ban a
+	// healthy upstream channel.
 	writeFailed := func(err error) bool {
-		if c.Request.Context().Err() != nil {
-			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
-			return false
-		}
-		streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+		clientWriteFailed = true
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
 		return false
 	}
 
@@ -233,8 +233,13 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			streamErr = types.NewOpenAIError(err, types.ErrorCodeJsonMarshalFailed, http.StatusInternalServerError)
 			return false
 		}
-		c.Render(-1, common.CustomEvent{Data: "data: " + string(geminiResponseStr)})
-		_ = helper.FlushWriter(c)
+		event := common.CustomEvent{Data: "data: " + string(geminiResponseStr)}
+		if err := event.Render(c.Writer); err != nil {
+			return writeFailed(err)
+		}
+		if err := helper.FlushWriter(c); err != nil {
+			return writeFailed(err)
+		}
 		return true
 	}
 
@@ -292,12 +297,33 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 
-		if streamResp.Type == "response.error" || streamResp.Type == "response.failed" {
+		if streamResp.Type == "error" || streamResp.Type == "response.error" || streamResp.Type == "response.failed" {
 			upstreamFailed = true
 			if streamResp.Response != nil {
 				failedUsage = streamResp.Response.Usage
 				if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && oaiErr.Type != "" {
 					streamErr = types.WithOpenAIError(*oaiErr, http.StatusInternalServerError)
+					stopStream(sr, streamErr)
+					return
+				}
+			}
+			var rawErr struct {
+				Error   any    `json:"error"`
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			}
+			if err := common.UnmarshalJsonStr(data, &rawErr); err == nil {
+				if oaiErr := dto.GetOpenAIError(rawErr.Error); oaiErr != nil && (oaiErr.Message != "" || oaiErr.Type != "") {
+					streamErr = types.WithOpenAIError(*oaiErr, http.StatusInternalServerError)
+					stopStream(sr, streamErr)
+					return
+				}
+				if rawErr.Message != "" {
+					errType := rawErr.Code
+					if errType == "" {
+						errType = "upstream_error"
+					}
+					streamErr = types.WithOpenAIError(types.OpenAIError{Message: rawErr.Message, Type: errType, Code: rawErr.Code}, http.StatusInternalServerError)
 					stopStream(sr, streamErr)
 					return
 				}
@@ -346,6 +372,16 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				usage.PromptTokens = estimate.PromptTokens
 			}
 			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+			if usage.BillingUsage != nil && usage.BillingUsage.OpenAIUsage != nil {
+				cloned := dto.CloneBillingUsage(usage.BillingUsage)
+				cloned.OpenAIUsage.PromptTokens = usage.PromptTokens
+				cloned.OpenAIUsage.InputTokens = usage.PromptTokens
+				cloned.OpenAIUsage.CompletionTokens = usage.CompletionTokens
+				cloned.OpenAIUsage.OutputTokens = usage.CompletionTokens
+				cloned.OpenAIUsage.TotalTokens = usage.TotalTokens
+				cloned.Estimated = true
+				usage.BillingUsage = cloned
+			}
 		}
 		logger.LogError(c, "responses stream failed after output was delivered, billing the delivered output: "+streamErr.Error())
 		streamErr.SetMessage(common.MessageWithRequestId(streamErr.Error(), c.GetString(common.RequestIdKey)))
@@ -364,7 +400,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		state.SetUsage(usage)
 	}
-	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+	if clientWriteFailed || info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
 		return usage, nil
 	}
 

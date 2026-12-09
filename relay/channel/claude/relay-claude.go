@@ -190,12 +190,16 @@ func HandleStartedStreamError(c *gin.Context, info *relaycommon.RelayInfo, claud
 // completeClaudeStreamUsage fills the usage a stream left unreported from the
 // streamed content and finalizes its billing usage.
 func completeClaudeStreamUsage(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
+	if claudeInfo == nil || claudeInfo.Usage == nil {
+		return
+	}
 	// Claude input_tokens excludes cache reads and writes, so a fully cached
 	// prompt reports zero input; the prompt is uncounted only when the total
 	// with cache is zero as well. Zero output is uncounted only when content
 	// was streamed, so a refusal before any output keeps its zeros.
 	missingInputUsage := buildOpenAIStyleUsageFromClaudeUsage(claudeInfo.Usage).PromptTokens == 0
 	missingOutputUsage := claudeInfo.Usage.CompletionTokens == 0 && claudeInfo.ResponseText.Len() > 0
+	estimated := false
 	if missingInputUsage || missingOutputUsage || !claudeInfo.Done {
 		if common.DebugEnabled {
 			common.SysLog("claude response usage is not complete, maybe upstream error")
@@ -205,17 +209,33 @@ func completeClaudeStreamUsage(c *gin.Context, info *relaycommon.RelayInfo, clau
 		if missingOutputUsage ||
 			(!claudeInfo.Done && fallback.CompletionTokens > claudeInfo.Usage.CompletionTokens) {
 			claudeInfo.Usage.CompletionTokens = fallback.CompletionTokens
+			estimated = true
 		}
 		if missingInputUsage {
 			claudeInfo.Usage.PromptTokens = fallback.PromptTokens
+			estimated = true
 		}
 		claudeInfo.Usage.TotalTokens = claudeInfo.Usage.PromptTokens + claudeInfo.Usage.CompletionTokens
 	}
-	if claudeInfo.Usage != nil {
-		claudeInfo.Usage.UsageSemantic = "anthropic"
-	}
-	if claudeInfo.Usage != nil && claudeInfo.Usage.BillingUsage == nil {
-		claudeInfo.Usage.BillingUsage = dto.NewClaudeMessagesBillingUsage(buildMessageDeltaPatchUsage(nil, claudeInfo))
+	claudeInfo.Usage.UsageSemantic = "anthropic"
+	// Settlement prefers BillingUsage; refresh it whenever fallback estimation
+	// updated PromptTokens/CompletionTokens or when BillingUsage was never set.
+	if claudeInfo.Usage.BillingUsage == nil {
+		billingUsage := dto.NewClaudeMessagesBillingUsage(buildMessageDeltaPatchUsage(nil, claudeInfo))
+		if billingUsage != nil {
+			billingUsage.Estimated = estimated
+		}
+		claudeInfo.Usage.BillingUsage = billingUsage
+	} else if estimated {
+		cloned := dto.CloneBillingUsage(claudeInfo.Usage.BillingUsage)
+		if cloned.ClaudeUsage == nil {
+			cloned.ClaudeUsage = buildMessageDeltaPatchUsage(nil, claudeInfo)
+		} else {
+			cloned.ClaudeUsage.InputTokens = claudeInfo.Usage.PromptTokens
+			cloned.ClaudeUsage.OutputTokens = claudeInfo.Usage.CompletionTokens
+		}
+		cloned.Estimated = true
+		claudeInfo.Usage.BillingUsage = cloned
 	}
 }
 

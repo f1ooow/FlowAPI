@@ -142,7 +142,28 @@ func (s *ChatToResponsesStreamState) UsageText() string {
 	if s == nil {
 		return ""
 	}
-	return s.text.String()
+	var b strings.Builder
+	for _, msg := range s.closedMessages {
+		for _, c := range msg.Content {
+			b.WriteString(c.Text)
+		}
+	}
+	if !s.textDone {
+		b.WriteString(s.text.String())
+	}
+	for _, r := range s.closedReasonings {
+		for _, part := range r.Content {
+			b.WriteString(part.Text)
+		}
+	}
+	if !s.reasoningDone {
+		b.WriteString(s.reasoning.String())
+	}
+	for _, tool := range s.sortedTools() {
+		b.WriteString(tool.Name)
+		b.WriteString(tool.Arguments.String())
+	}
+	return b.String()
 }
 
 func (s *ChatToResponsesStreamState) appendTextDelta(delta string) []ChatToResponsesStreamEvent {
@@ -330,13 +351,10 @@ func (s *ChatToResponsesStreamState) doneDeltaEvents() []ChatToResponsesStreamEv
 		s.closedReasonings = append(s.closedReasonings, *closedReasoning)
 	}
 	for _, tool := range s.sortedTools() {
-		if tool.Done {
+		if tool.Done || !tool.Announced {
 			continue
 		}
 		tool.Done = true
-		if !tool.Announced {
-			continue
-		}
 		events = append(events, responsesStreamEvent(responsesEventFunctionArgsDone, dto.ResponsesStreamResponse{
 			Type:        responsesEventFunctionArgsDone,
 			OutputIndex: intPtr(tool.OutputIndex),

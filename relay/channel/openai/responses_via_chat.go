@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -77,6 +78,8 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	streamErr := (*types.NewAPIError)(nil)
+	upstreamFailed := false
+	clientWriteFailed := false
 
 	sendEvent := func(event relayconvert.ChatToResponsesStreamEvent) bool {
 		data, err := common.Marshal(event.Payload)
@@ -85,14 +88,12 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return false
 		}
 		if err := helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: event.Type}, string(data)); err != nil {
-			// When the client went away the upstream already produced output,
-			// so the stream stops and settles normally instead of failing; any
-			// other write error stays a server error.
-			if c.Request.Context().Err() != nil {
-				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
-				return false
-			}
-			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+			// Client write failures (canceled context, StreamWriteBudget timeout,
+			// or closed client connection) settle the already-delivered output
+			// normally instead of returning a 500 that would refund or auto-ban
+			// a healthy upstream channel.
+			clientWriteFailed = true
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
 			return false
 		}
 		return true
@@ -107,7 +108,12 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		var errorResp dto.OpenAITextResponse
 		if err := common.UnmarshalJsonStr(data, &errorResp); err == nil {
 			if oaiError := errorResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-				streamErr = types.WithOpenAIError(*oaiError, resp.StatusCode)
+				upstreamFailed = true
+				statusCode := resp.StatusCode
+				if statusCode < http.StatusBadRequest {
+					statusCode = http.StatusInternalServerError
+				}
+				streamErr = types.WithOpenAIError(*oaiError, statusCode)
 				stopStream(sr, streamErr)
 				return
 			}
@@ -144,7 +150,38 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	}
 
 	if streamErr != nil {
-		return nil, streamErr
+		if !upstreamFailed || state.UsageText() == "" {
+			return nil, streamErr
+		}
+		usage := state.Usage()
+		if usage == nil || usage.TotalTokens == 0 {
+			usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+		} else if usage.CompletionTokens == 0 || usage.PromptTokens == 0 {
+			estimate := service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+			if usage.CompletionTokens == 0 {
+				usage.CompletionTokens = estimate.CompletionTokens
+			}
+			if usage.PromptTokens == 0 {
+				usage.PromptTokens = estimate.PromptTokens
+			}
+			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+			if usage.BillingUsage != nil && usage.BillingUsage.OpenAIUsage != nil {
+				cloned := dto.CloneBillingUsage(usage.BillingUsage)
+				cloned.OpenAIUsage.PromptTokens = usage.PromptTokens
+				cloned.OpenAIUsage.InputTokens = usage.PromptTokens
+				cloned.OpenAIUsage.CompletionTokens = usage.CompletionTokens
+				cloned.OpenAIUsage.OutputTokens = usage.CompletionTokens
+				cloned.OpenAIUsage.TotalTokens = usage.TotalTokens
+				cloned.Estimated = true
+				usage.BillingUsage = cloned
+			}
+		}
+		logger.LogError(c, "chat-to-responses stream failed after output was delivered, billing the delivered output: "+streamErr.Error())
+		streamErr.SetMessage(common.MessageWithRequestId(streamErr.Error(), c.GetString(common.RequestIdKey)))
+		if c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
+			helper.StreamErrorData(c, types.RelayFormatOpenAIResponses, streamErr)
+		}
+		return usage, nil
 	}
 
 	usage := state.Usage()
@@ -152,7 +189,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		state.SetUsage(usage)
 	}
-	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+	if clientWriteFailed || info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
 		return usage, nil
 	}
 

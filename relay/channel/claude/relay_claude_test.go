@@ -566,3 +566,71 @@ func TestCompleteClaudeStreamUsage_PreservesFullyCachedPromptAndZeroOutputRefusa
 	assert.Equal(t, 0, claudeInfo.Usage.CompletionTokens, "zero-output refusal without streamed text must stay zero")
 	assert.Equal(t, 500, claudeInfo.Usage.PromptTokensDetails.CachedTokens)
 }
+
+func TestCompleteClaudeStreamUsage_SyncsBillingUsageOnMidStreamAndFallback(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	info := &relaycommon.RelayInfo{
+		RelayFormat:     types.RelayFormatClaude,
+		OriginModelName: "claude-opus-4-7",
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "claude-opus-4-7"},
+	}
+	info.SetEstimatePromptTokens(500)
+
+	t.Run("mid-stream error after message_start refreshes existing BillingUsage.ClaudeUsage.OutputTokens", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		body := strings.Join([]string{
+			`data: {"type":"message_start","message":{"id":"msg_1","model":"claude-opus-4-7","usage":{"input_tokens":42,"cache_read_input_tokens":100,"output_tokens":1}}}`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"The quick brown fox jumps over the lazy dog repeatedly to generate substantial output tokens."}}`,
+			`data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}`,
+			``,
+		}, "\n\n")
+		usage, apiErr := ClaudeStreamHandler(c, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, info)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		require.Greater(t, usage.CompletionTokens, 5)
+		require.NotNil(t, usage.BillingUsage)
+		require.NotNil(t, usage.BillingUsage.ClaudeUsage)
+		assert.True(t, usage.BillingUsage.Estimated)
+		assert.Equal(t, 42, usage.BillingUsage.ClaudeUsage.InputTokens)
+		assert.Equal(t, 100, usage.BillingUsage.ClaudeUsage.CacheReadInputTokens)
+		assert.Equal(t, usage.CompletionTokens, usage.BillingUsage.ClaudeUsage.OutputTokens)
+	})
+
+	t.Run("nil BillingUsage fallback populates both InputTokens and OutputTokens", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		claudeInfo := &ClaudeResponseInfo{
+			Done:  false,
+			Usage: &dto.Usage{},
+		}
+		claudeInfo.ResponseText.WriteString("Fallback text without any upstream usage event.")
+		completeClaudeStreamUsage(c, info, claudeInfo)
+		require.NotNil(t, claudeInfo.Usage.BillingUsage)
+		require.NotNil(t, claudeInfo.Usage.BillingUsage.ClaudeUsage)
+		assert.True(t, claudeInfo.Usage.BillingUsage.Estimated)
+		assert.Equal(t, 500, claudeInfo.Usage.BillingUsage.ClaudeUsage.InputTokens)
+		assert.Equal(t, claudeInfo.Usage.CompletionTokens, claudeInfo.Usage.BillingUsage.ClaudeUsage.OutputTokens)
+		assert.Greater(t, claudeInfo.Usage.BillingUsage.ClaudeUsage.OutputTokens, 0)
+	})
+
+	t.Run("pure tool_use input_json_delta stream bills delivered args on mid-stream error", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		body := strings.Join([]string{
+			`data: {"type":"message_start","message":{"id":"msg_tool","model":"claude-opus-4-7","usage":{"input_tokens":80,"output_tokens":0}}}`,
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"run_cmd","input":{}}}`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"go test ./... && ls -la\"}"}}`,
+			`data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}`,
+			``,
+		}, "\n\n")
+		usage, apiErr := ClaudeStreamHandler(c, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, info)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Greater(t, usage.CompletionTokens, 0)
+		require.NotNil(t, usage.BillingUsage)
+		require.NotNil(t, usage.BillingUsage.ClaudeUsage)
+		assert.Equal(t, usage.CompletionTokens, usage.BillingUsage.ClaudeUsage.OutputTokens)
+	})
+}

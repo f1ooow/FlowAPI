@@ -444,7 +444,9 @@ func TestAwsStreamHandlerStopsAtClientCancellationAndKeepsPartialBillingUsage(t 
 	assert.Equal(t, dto.BillingUsageSourceClaudeMessages, result.usage.BillingUsage.Source)
 	assert.Equal(t, dto.BillingUsageSemanticAnthropic, result.usage.BillingUsage.Semantic)
 	assert.Equal(t, 100, result.usage.BillingUsage.ClaudeUsage.InputTokens)
-	assert.Equal(t, 1, result.usage.BillingUsage.ClaudeUsage.OutputTokens)
+	assert.Equal(t, result.usage.CompletionTokens, result.usage.BillingUsage.ClaudeUsage.OutputTokens)
+	assert.GreaterOrEqual(t, result.usage.BillingUsage.ClaudeUsage.OutputTokens, 1)
+	assert.Less(t, result.usage.BillingUsage.ClaudeUsage.OutputTokens, 423)
 	assert.Equal(t, bodyLengthBeforeCancel, responseWriter.Body.Len())
 	assert.NotContains(t, responseWriter.Body.String(), "[DONE]")
 

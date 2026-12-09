@@ -275,18 +275,23 @@ func SetEventStreamHeaders(c *gin.Context) {
 
 func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
 	if requestContextDone(c) {
-		return nil
+		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
 	jsonData, err := common.Marshal(resp)
 	if err != nil {
 		common.SysError("error marshalling stream response: " + err.Error())
-	} else {
-		c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
-		c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonData)})
+		return err
 	}
-	_ = FlushWriter(c)
-	return nil
+	event := common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)}
+	if err := event.Render(c.Writer); err != nil {
+		return err
+	}
+	event.Data = "data: " + string(jsonData)
+	if err := event.Render(c.Writer); err != nil {
+		return err
+	}
+	return FlushWriter(c)
 }
 
 func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) {
@@ -368,8 +373,18 @@ func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.N
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)
 	}
 	status.MarkFailed(string(apiError.GetErrorCode()), string(apiError.GetErrorType()), apiError.StatusCode)
-	if format == types.RelayFormatClaude {
+	switch format {
+	case types.RelayFormatClaude:
 		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError()})
+		return
+	case types.RelayFormatOpenAIResponses:
+		payload, err := common.Marshal(gin.H{
+			"type":  "error",
+			"error": apiError.ToOpenAIError(),
+		})
+		if err == nil {
+			_ = ResponseChunkData(c, dto.ResponsesStreamResponse{Type: "error"}, string(payload))
+		}
 		return
 	}
 	_ = ObjectData(c, gin.H{"error": apiError.ToOpenAIError()})

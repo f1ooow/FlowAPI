@@ -326,6 +326,66 @@ func TestChatCompletionsToResponsesDropsUnnamedAndHoldsStreamToolCallsUntilNamed
 		assert.Equal(t, "call_late", completed.Payload.Response.Output[0].CallId)
 		assert.Equal(t, `"{\"a\":1}"`, string(completed.Payload.Response.Output[0].Arguments))
 	})
+
+	t.Run("late-named tool arriving after mid-stream finish_reason still emits done on finalize", func(t *testing.T) {
+		state := NewChatToResponsesStreamState("resp_late_mid", "gpt-test")
+		idx0 := 0
+		toolCalls := "tool_calls"
+
+		var events []ChatToResponsesStreamEvent
+		events = append(events, mustResponsesEventsFromChatChunk(t, state, &dto.ChatCompletionsStreamResponse{
+			Id: "chatcmpl_3", Model: "gpt-test",
+			Choices: []dto.ChatCompletionsStreamResponseChoice{{
+				Delta: dto.ChatCompletionsStreamResponseChoiceDelta{
+					ReasoningContent: lo.ToPtr("step one "),
+					Content:          lo.ToPtr("first text "),
+					ToolCalls: []dto.ToolCallResponse{
+						{Index: &idx0, ID: "call_mid", Type: "function", Function: dto.FunctionResponse{Arguments: `{"k":`}},
+					},
+				},
+				FinishReason: &toolCalls,
+			}},
+		})...)
+		// Tool name arrives in a later chunk after the mid-stream finish_reason.
+		events = append(events, mustResponsesEventsFromChatChunk(t, state, &dto.ChatCompletionsStreamResponse{
+			Choices: []dto.ChatCompletionsStreamResponseChoice{{
+				Delta: dto.ChatCompletionsStreamResponseChoiceDelta{
+					Content: lo.ToPtr("second text"),
+					ToolCalls: []dto.ToolCallResponse{
+						{Index: &idx0, Function: dto.FunctionResponse{Name: "late_fn", Arguments: `"v"}`}},
+					},
+				},
+			}},
+		})...)
+		events = append(events, FinalizeChatCompletionsStreamToResponses(state)...)
+
+		var sawToolAdded, sawToolArgsDone, sawToolItemDone bool
+		for _, ev := range events {
+			switch ev.Type {
+			case responsesEventOutputItemAdded:
+				if ev.Payload.Item != nil && ev.Payload.Item.Name == "late_fn" {
+					sawToolAdded = true
+				}
+			case responsesEventFunctionArgsDone:
+				if ev.Payload.ItemID == "call_mid" {
+					sawToolArgsDone = true
+				}
+			case responsesEventOutputItemDone:
+				if ev.Payload.Item != nil && ev.Payload.Item.Name == "late_fn" {
+					sawToolItemDone = true
+				}
+			}
+		}
+		assert.True(t, sawToolAdded, "late-named tool should be announced")
+		assert.True(t, sawToolArgsDone, "late-named tool must emit function_call_arguments.done on finalize")
+		assert.True(t, sawToolItemDone, "late-named tool must emit output_item.done on finalize")
+
+		usageText := state.UsageText()
+		assert.Contains(t, usageText, "first text ")
+		assert.Contains(t, usageText, "second text")
+		assert.Contains(t, usageText, "step one ")
+		assert.Contains(t, usageText, `{"k":"v"}`)
+	})
 }
 
 func mustResponsesEventsFromChatChunk(t *testing.T, state *ChatToResponsesStreamState, chunk *dto.ChatCompletionsStreamResponse) []ChatToResponsesStreamEvent {
