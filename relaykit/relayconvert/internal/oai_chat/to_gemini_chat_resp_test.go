@@ -110,3 +110,43 @@ func TestStreamResponseOpenAI2GeminiMapsToolCallFinishReasonAndUsage(t *testing.
 func geminiRespPtr[T any](value T) *T {
 	return &value
 }
+
+func TestOpenAI2GeminiReportsCachedContentTokens(t *testing.T) {
+	nonStream := ResponseOpenAI2Gemini(&dto.OpenAITextResponse{
+		Model: "claude-sonnet-4-6",
+		Choices: []dto.OpenAITextResponseChoice{{
+			Message:      dto.Message{Role: "assistant", Content: "ok"},
+			FinishReason: "stop",
+		}},
+		Usage: dto.Usage{
+			PromptTokens:        100,
+			CompletionTokens:    20,
+			TotalTokens:         120,
+			PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 60},
+		},
+	}, nil)
+	assert.Equal(t, 60, nonStream.UsageMetadata.CachedContentTokenCount)
+
+	stream := StreamResponseOpenAI2Gemini(&dto.ChatCompletionsStreamResponse{
+		Choices: []dto.ChatCompletionsStreamResponseChoice{{
+			FinishReason: geminiRespPtr("stop"),
+		}},
+		Usage: &dto.Usage{
+			PromptTokens:        100,
+			CompletionTokens:    20,
+			TotalTokens:         120,
+			PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 60},
+		},
+	}, &convmeta.Values{})
+	require.NotNil(t, stream)
+	assert.Equal(t, 60, stream.UsageMetadata.CachedContentTokenCount)
+
+	nonPositive := ResponseOpenAI2Gemini(&dto.OpenAITextResponse{
+		Choices: []dto.OpenAITextResponseChoice{{Message: dto.Message{Role: "assistant", Content: "ok"}}},
+		Usage: dto.Usage{
+			PromptTokens:        10,
+			PromptTokensDetails: dto.InputTokenDetails{CachedTokens: -5},
+		},
+	}, nil)
+	assert.Equal(t, 0, nonPositive.UsageMetadata.CachedContentTokenCount)
+}
