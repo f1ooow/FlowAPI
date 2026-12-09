@@ -468,3 +468,22 @@ func TestConvertClaudeRequestPreservesMessageOutputConfig(t *testing.T) {
 	assert.NotContains(t, upstream.Messages[0], "output_config")
 	assert.NotContains(t, upstream.Messages[2], "output_config")
 }
+
+func TestThinkingBlockBindingAndMultiAnthropicBetaHeaders(t *testing.T) {
+	raw := `{"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"},"future_flag":true}`
+	var thinking dto.Thinking
+	require.NoError(t, common.UnmarshalJsonStr(raw, &thinking))
+	assert.JSONEq(t, `{"prefix_mismatch_behavior":"drop_block"}`, string(thinking.BlockBinding))
+	encoded, err := common.Marshal(thinking)
+	require.NoError(t, err)
+	assert.JSONEq(t, raw, string(encoded))
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Request.Header.Add("anthropic-beta", "thinking-binding-controls-2026-08-01")
+	c.Request.Header.Add("anthropic-beta", "interleaved-thinking-2025-05-14")
+	outHeader := http.Header{}
+	CommonClaudeHeadersOperation(c, &outHeader, &relaycommon.RelayInfo{OriginModelName: "claude-opus-4-7"})
+	assert.Equal(t, "thinking-binding-controls-2026-08-01,interleaved-thinking-2025-05-14", outHeader.Get("anthropic-beta"))
+}
