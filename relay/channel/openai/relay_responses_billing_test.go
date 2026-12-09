@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
@@ -497,4 +498,43 @@ func TestOaiResponsesStreamHandlerDeliveredCompletionLifecycle(t *testing.T) {
 		assert.Equal(t, relaycommon.StreamEndReasonHandlerStop, info.StreamStatus.EndReason)
 		assert.ErrorIs(t, info.StreamStatus.EndError, flushErr)
 	})
+}
+
+func TestOaiResponsesToChatStreamHandlerFailureAfterOutputBillsDelivered(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 5
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	streamBody := strings.Join([]string{
+		`data: {"type":"response.output_text.delta","delta":"hello world"}`,
+		`data: {"type":"response.failed","response":{"status":"failed","error":{"type":"server_error","message":"upstream failed"}}}`,
+		``,
+	}, "\n\n")
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Set(common.RequestIdKey, "converted-fail-test")
+	info := &relaycommon.RelayInfo{
+		RelayFormat:     types.RelayFormatOpenAI,
+		OriginModelName: "gpt-4o",
+		IsStream:        true,
+		DisablePing:     true,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+	}
+	info.SetEstimatePromptTokens(25)
+
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(streamBody)),
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+	}
+
+	usage, apiErr := OaiResponsesToChatStreamHandler(c, info, resp)
+	require.Nil(t, apiErr, "upstream failure after delivered output must settle and not return retryable error")
+	require.NotNil(t, usage)
+	assert.Equal(t, 25, usage.PromptTokens)
+	assert.Greater(t, usage.CompletionTokens, 0)
+	assert.Contains(t, w.Body.String(), "upstream failed")
 }
