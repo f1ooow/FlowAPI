@@ -97,7 +97,6 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		}
 		started = true
 		observeResponsesStreamOutcome(info.StreamStatus, &streamResponse)
-		sendResponsesStreamData(c, streamResponse, data)
 		switch streamResponse.Type {
 		case "response.completed", "response.done":
 			if streamResponse.Response != nil {
@@ -167,6 +166,14 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				}
 			}
 		}
+		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
+			sr.Stop(err)
+			return
+		}
+		if (streamResponse.Type == "response.completed" || streamResponse.Type == "response.done") &&
+			streamResponse.Response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
+			sr.Done()
+		}
 	})
 	if streamErr != nil {
 		return nil, streamErr
@@ -201,9 +208,21 @@ func observeResponsesStreamOutcome(status *relaycommon.StreamStatus, event *dto.
 	}
 	switch event.Type {
 	case "response.completed", "response.done":
-		if event.Response != nil && relaycommon.IsNonBillableResponsesStatus(event.Response.Status) {
-			status.MarkFailed("", "", 0)
-			return
+		if event.Response != nil && len(event.Response.Status) > 0 {
+			var respStatus string
+			if err := common.Unmarshal(event.Response.Status, &respStatus); err == nil {
+				switch strings.ToLower(strings.TrimSpace(respStatus)) {
+				case "failed":
+					status.MarkFailed("", "", 0)
+					return
+				case "incomplete":
+					status.MarkIncomplete("")
+					return
+				case "cancelled", "canceled":
+					status.MarkCancelled()
+					return
+				}
+			}
 		}
 		status.MarkCompleted()
 	case "response.failed":

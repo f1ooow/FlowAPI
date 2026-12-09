@@ -2,11 +2,15 @@ package openai
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -349,4 +353,148 @@ func TestOaiResponsesStreamHandlerMissingUsageEstimation(t *testing.T) {
 			assert.Equal(t, tc.wantPrompt+tc.wantCompletion, usage.TotalTokens)
 		})
 	}
+}
+
+type failingFlushWriter struct {
+	*httptest.ResponseRecorder
+	failWrite int
+	writes    int
+	writeErr  error
+	flushErr  error
+	onFlush   func()
+}
+
+func (w *failingFlushWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.failWrite > 0 && w.writes == w.failWrite {
+		return 0, w.writeErr
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *failingFlushWriter) Flush() {
+	if w.onFlush != nil {
+		w.onFlush()
+	}
+	w.ResponseRecorder.Flush()
+}
+
+func (w *failingFlushWriter) FlushError() error {
+	return w.flushErr
+}
+
+type blockingStreamBody struct {
+	data   *strings.Reader
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (b *blockingStreamBody) Read(p []byte) (int, error) {
+	if b.data.Len() > 0 {
+		return b.data.Read(p)
+	}
+	<-b.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (b *blockingStreamBody) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return nil
+}
+
+func TestOaiResponsesStreamHandlerDeliveredCompletionLifecycle(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 5
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	completedPayload := `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}}`
+
+	t.Run("stops after delivered response.completed without waiting for upstream EOF", func(t *testing.T) {
+		body := &blockingStreamBody{
+			data:   strings.NewReader("data: " + completedPayload + "\n\n"),
+			closed: make(chan struct{}),
+		}
+		t.Cleanup(func() { _ = body.Close() })
+
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-4o",
+			IsStream:        true,
+			DisablePing:     true,
+			StartTime:       time.Now(),
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+		}
+		resp := &http.Response{StatusCode: http.StatusOK, Body: body, Header: http.Header{"Content-Type": {"text/event-stream"}}}
+		usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
+		assert.Equal(t, string(relaycommon.ResponseOutcomeCompleted), info.StreamStatus.ResponseOutcome())
+		assert.False(t, info.StreamStatus.HasErrors())
+		assert.Equal(t, 7, usage.PromptTokens)
+		assert.Equal(t, 5, usage.CompletionTokens)
+	})
+
+	t.Run("reconciles concurrent cancel during completed flush as done", func(t *testing.T) {
+		body := &blockingStreamBody{
+			data:   strings.NewReader("data: " + completedPayload + "\n\n"),
+			closed: make(chan struct{}),
+		}
+		t.Cleanup(func() { _ = body.Close() })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		writer := &failingFlushWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			onFlush:          cancel,
+		}
+		c, _ := gin.CreateTestContext(writer)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-4o",
+			IsStream:        true,
+			DisablePing:     true,
+			StartTime:       time.Now(),
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+		}
+		resp := &http.Response{StatusCode: http.StatusOK, Body: body, Header: http.Header{"Content-Type": {"text/event-stream"}}}
+		_, apiErr := OaiResponsesStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
+		assert.NoError(t, info.StreamStatus.EndError)
+	})
+
+	t.Run("propagates flush error and stops stream", func(t *testing.T) {
+		body := &blockingStreamBody{
+			data:   strings.NewReader("data: " + completedPayload + "\n\n"),
+			closed: make(chan struct{}),
+		}
+		t.Cleanup(func() { _ = body.Close() })
+		flushErr := errors.New("downstream flush failed")
+		writer := &failingFlushWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			flushErr:         flushErr,
+		}
+		c, _ := gin.CreateTestContext(writer)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-4o",
+			IsStream:        true,
+			DisablePing:     true,
+			StartTime:       time.Now(),
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+		}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       body,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		}
+		_, apiErr := OaiResponsesStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		assert.Equal(t, relaycommon.StreamEndReasonHandlerStop, info.StreamStatus.EndReason)
+		assert.ErrorIs(t, info.StreamStatus.EndError, flushErr)
+	})
 }
