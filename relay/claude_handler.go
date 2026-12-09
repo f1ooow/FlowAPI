@@ -57,7 +57,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	if baseModel, effortLevel, ok := reasoning.TrimEffortSuffix(request.Model); !passThrough && ok && effortLevel != "" &&
 		(strings.HasPrefix(request.Model, "claude-opus-4-6") ||
 			strings.HasPrefix(request.Model, "claude-opus-4-7") ||
-			strings.HasPrefix(request.Model, "claude-opus-4-8")) {
+			strings.HasPrefix(request.Model, "claude-opus-4-8") ||
+			strings.HasPrefix(request.Model, "claude-opus-5") ||
+			strings.HasPrefix(request.Model, "claude-sonnet-5")) {
 		request.Model = baseModel
 		var priorBlockBinding json.RawMessage
 		if request.Thinking != nil {
@@ -69,9 +71,11 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		}
 		request.OutputConfig = json.RawMessage(fmt.Sprintf(`{"effort":"%s"}`, effortLevel))
 		if strings.HasPrefix(request.Model, "claude-opus-4-7") ||
-			strings.HasPrefix(request.Model, "claude-opus-4-8") {
-			// Opus 4.7/4.8 reject non-default temperature/top_p/top_k with 400
-			// and defaults display to "omitted"; restore the 4.6 visible summary.
+			strings.HasPrefix(request.Model, "claude-opus-4-8") ||
+			strings.HasPrefix(request.Model, "claude-opus-5") ||
+			strings.HasPrefix(request.Model, "claude-sonnet-5") {
+			// Opus 4.7+/5/Sonnet 5 reject non-default temperature/top_p/top_k with 400
+			// and default display to "omitted"; restore the 4.6 visible summary.
 			request.Thinking.Display = "summarized"
 			request.Temperature = nil
 			request.TopP = nil
@@ -85,10 +89,17 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		if request.Thinking == nil {
 			baseModel := strings.TrimSuffix(request.Model, "-thinking")
 			if strings.HasPrefix(baseModel, "claude-opus-4-7") ||
-				strings.HasPrefix(baseModel, "claude-opus-4-8") {
-				// Opus 4.7/4.8 reject thinking.type="enabled"; use adaptive at high effort.
+				strings.HasPrefix(baseModel, "claude-opus-4-8") ||
+				strings.HasPrefix(baseModel, "claude-opus-5") ||
+				strings.HasPrefix(baseModel, "claude-sonnet-5") {
+				// Opus 4.7+/5/Sonnet 5 reject thinking.type="enabled"; use adaptive thinking.
+				// Opus 5.5 defaults to medium effort; earlier adaptive models default to high.
+				defaultEffort := "high"
+				if strings.HasPrefix(baseModel, "claude-opus-5-5") || strings.HasPrefix(baseModel, "claude-opus-5.5") {
+					defaultEffort = "medium"
+				}
 				request.Thinking = &dto.Thinking{Type: "adaptive", Display: "summarized"}
-				request.OutputConfig = json.RawMessage(`{"effort":"high"}`)
+				request.OutputConfig = json.RawMessage(fmt.Sprintf(`{"effort":"%s"}`, defaultEffort))
 				request.Temperature = nil
 				request.TopP = nil
 				request.TopK = nil

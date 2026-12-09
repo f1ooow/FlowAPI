@@ -382,6 +382,23 @@ func TestOpenAIChatRequestToClaudeMessages_ClaudeOpus48ThinkingUsesAdaptiveHighE
 	require.Nil(t, claudeRequest.TopK)
 }
 
+func TestOpenAIChatRequestToClaudeMessages_ClaudeOpus55ThinkingUsesMediumEffort(t *testing.T) {
+	request := dto.GeneralOpenAIRequest{
+		Model:       "claude-opus-5-5-thinking",
+		Temperature: commonPointer(0.7),
+		Messages:    []dto.Message{{Role: "user", Content: "hello"}},
+	}
+
+	claudeRequest, err := relayconvert.OpenAIChatRequestToClaudeMessages(nil, &relaycommon.RelayInfo{}, request)
+	require.NoError(t, err)
+	require.Equal(t, "claude-opus-5-5", claudeRequest.Model)
+	require.NotNil(t, claudeRequest.Thinking)
+	require.Equal(t, "adaptive", claudeRequest.Thinking.Type)
+	require.Equal(t, "summarized", claudeRequest.Thinking.Display)
+	require.JSONEq(t, `{"effort":"medium"}`, string(claudeRequest.OutputConfig))
+	require.Nil(t, claudeRequest.Temperature)
+}
+
 func TestClaudeStreamHandler_MidStreamErrorAfterOutputForwardsErrorAndBills(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	oldTimeout := constant.StreamingTimeout
