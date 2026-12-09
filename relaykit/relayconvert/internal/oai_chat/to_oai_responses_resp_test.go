@@ -268,6 +268,66 @@ func TestChatCompletionsStreamToResponsesReopensItemsAfterMidStreamFinishReason(
 			}
 }
 
+func TestChatCompletionsToResponsesDropsUnnamedAndHoldsStreamToolCallsUntilNamed(t *testing.T) {
+	t.Run("non-stream skips unnamed function call", func(t *testing.T) {
+		msg := dto.Message{Role: "assistant"}
+		msg.SetToolCalls([]dto.ToolCallResponse{
+			{ID: "call_empty", Type: "function", Function: dto.FunctionResponse{Name: "", Arguments: "{}"}},
+			{ID: "call_real", Type: "function", Function: dto.FunctionResponse{Name: "lookup", Arguments: `{"q":"x"}`}},
+		})
+		resp := &dto.OpenAITextResponse{
+			Id:    "chatcmpl_1",
+			Model: "gpt-test",
+			Choices: []dto.OpenAITextResponseChoice{{
+				Message:      msg,
+				FinishReason: "tool_calls",
+			}},
+		}
+		out, _, err := ChatCompletionsResponseToResponsesResponse(resp, "resp_1")
+		require.NoError(t, err)
+		require.Len(t, out.Output, 1)
+		assert.Equal(t, "lookup", out.Output[0].Name)
+		assert.Equal(t, "call_real", out.Output[0].CallId)
+	})
+
+	t.Run("stream holds fragments until name arrives and omits permanently nameless calls", func(t *testing.T) {
+		state := NewChatToResponsesStreamState("resp_2", "gpt-test")
+		idx0, idx1 := 0, 1
+		events := mustResponsesEventsFromChatChunk(t, state, &dto.ChatCompletionsStreamResponse{
+			Id: "chatcmpl_2", Model: "gpt-test",
+			Choices: []dto.ChatCompletionsStreamResponseChoice{{
+				Delta: dto.ChatCompletionsStreamResponseChoiceDelta{
+					ToolCalls: []dto.ToolCallResponse{
+						{Index: &idx0, Type: "function", Function: dto.FunctionResponse{Arguments: `{"a":`}},
+						{Index: &idx1, ID: "call_orphan", Type: "function", Function: dto.FunctionResponse{Arguments: `{"x":1}`}},
+					},
+				},
+			}},
+		})
+		// Only response.created should have been emitted while neither tool has a name.
+		require.Len(t, events, 1)
+		assert.Equal(t, responsesEventCreated, events[0].Type)
+
+		events = append(events, mustResponsesEventsFromChatChunk(t, state, &dto.ChatCompletionsStreamResponse{
+			Choices: []dto.ChatCompletionsStreamResponseChoice{{
+				Delta: dto.ChatCompletionsStreamResponseChoiceDelta{
+					ToolCalls: []dto.ToolCallResponse{
+						{Index: &idx0, ID: "call_late", Type: "function", Function: dto.FunctionResponse{Name: "run", Arguments: `1}`}},
+					},
+				},
+			}},
+		})...)
+		events = append(events, FinalizeChatCompletionsStreamToResponses(state)...)
+
+		completed := events[len(events)-1]
+		require.Equal(t, responsesEventCompleted, completed.Type)
+		require.Len(t, completed.Payload.Response.Output, 1)
+		assert.Equal(t, "run", completed.Payload.Response.Output[0].Name)
+		assert.Equal(t, "call_late", completed.Payload.Response.Output[0].CallId)
+		assert.Equal(t, `"{\"a\":1}"`, string(completed.Payload.Response.Output[0].Arguments))
+	})
+}
+
 func mustResponsesEventsFromChatChunk(t *testing.T, state *ChatToResponsesStreamState, chunk *dto.ChatCompletionsStreamResponse) []ChatToResponsesStreamEvent {
 	t.Helper()
 	events, err := ChatCompletionsStreamChunkToResponsesEvents(chunk, state)
