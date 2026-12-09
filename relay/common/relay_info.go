@@ -14,6 +14,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
+	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
@@ -476,6 +477,9 @@ func reasoningEffortFromRequest(request dto.Request) string {
 	case *dto.GeminiChatRequest:
 		if req != nil && req.GenerationConfig.ThinkingConfig != nil {
 			effort = req.GenerationConfig.ThinkingConfig.ThinkingLevel
+			if canonical, ok := kitreasoning.CanonicalEffort(effort); ok {
+				effort = canonical
+			}
 		}
 	}
 	return strings.TrimSpace(effort)

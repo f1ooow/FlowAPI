@@ -49,3 +49,26 @@ func ParseDeepSeekV4ThinkingSuffix(modelName string) (baseModel string, thinking
 		return modelName, "", "", false
 	}
 }
+
+// CanonicalEffort normalizes case-insensitive reasoning effort / Gemini
+// thinkingLevel values (e.g. "HIGH", "Low") to their lowercase canonical form.
+func CanonicalEffort(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "none":
+		return "none", true
+	case "minimal":
+		return "minimal", true
+	case "low":
+		return "low", true
+	case "medium":
+		return "medium", true
+	case "high":
+		return "high", true
+	case "xhigh":
+		return "xhigh", true
+	case "max":
+		return "max", true
+	default:
+		return "", false
+	}
+}

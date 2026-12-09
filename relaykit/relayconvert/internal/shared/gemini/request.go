@@ -163,6 +163,12 @@ func ApplyThinkingConfig(geminiRequest *dto.GeminiChatRequest, info convmeta.Met
 			ThinkingLevel:   level,
 		}
 		info.SetReasoningEffort(level)
+	} else if config := geminiRequest.GenerationConfig.ThinkingConfig; config != nil && config.ThinkingLevel != "" {
+		if canonical, ok := reasoning.CanonicalEffort(config.ThinkingLevel); ok {
+			info.SetReasoningEffort(canonical)
+		} else {
+			info.SetReasoningEffort(strings.TrimSpace(config.ThinkingLevel))
+		}
 	}
 }
 

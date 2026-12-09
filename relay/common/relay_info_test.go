@@ -143,6 +143,15 @@ func TestGenRelayInfoCapturesRequestReasoningEffort(t *testing.T) {
 			}},
 			expected: "low",
 		},
+		{
+			name:        "Gemini uppercase thinking level logs canonical effort",
+			path:        "/v1beta/models/gemini-3.8-flash:generateContent",
+			relayFormat: types.RelayFormatGemini,
+			request: &dto.GeminiChatRequest{GenerationConfig: dto.GeminiChatGenerationConfig{
+				ThinkingConfig: &dto.GeminiThinkingConfig{ThinkingLevel: "HIGH"},
+			}},
+			expected: "high",
+		},
 	}
 
 	for _, tt := range tests {
