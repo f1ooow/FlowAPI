@@ -34,4 +34,20 @@ func TestShouldDisableChannelSkipsLocalErrors(t *testing.T) {
 	)
 	assert.Equal(t, "upstream", RelayErrorSource(upstreamBadResp))
 	assert.True(t, ShouldDisableChannel(upstreamBadResp))
+
+	assert.Equal(t, "", RelayErrorSource(nil))
+
+	// Local 500 errors (such as ErrorCodeBadRequestBody from AWS/Volcengine)
+	// must neither retry nor auto-ban channels in ClassifyRelayRetry.
+	local500 := types.NewErrorWithStatusCode(
+		errors.New("bad request body"),
+		types.ErrorCodeBadRequestBody,
+		http.StatusInternalServerError,
+	)
+	assert.Equal(t, "local", RelayErrorSource(local500))
+	assert.False(t, ShouldDisableChannel(local500))
+	decision := ClassifyRelayRetry(nil, local500, false)
+	assert.False(t, decision.Retryable)
+	assert.False(t, decision.AutoBanEligible)
+	assert.Equal(t, "local_or_client_error", decision.Reason)
 }

@@ -27,3 +27,29 @@ func TestNewAPIErrorFromParamOverride_ClassifiesRequestValueVsConfigError(t *tes
 	assert.Equal(t, types.ErrorCodeChannelParamOverrideInvalid, cfgErr.GetErrorCode())
 	assert.True(t, types.IsChannelError(cfgErr))
 }
+
+func TestParamOverrideContextMismatchIsConfigErrorNotRequestError(t *testing.T) {
+	body := []byte(`{"model":"gpt-4o"}`)
+	override := map[string]any{
+		"operations": []any{
+			map[string]any{
+				"path":  "temperature",
+				"mode":  "set",
+				"value": 0.5,
+				"conditions": []any{
+					map[string]any{
+						"path":  "user_id",
+						"mode":  "full",
+						"value": "not-a-number",
+					},
+				},
+			},
+		},
+	}
+	_, err := relaycommon.ApplyParamOverride(body, override, map[string]any{"user_id": 42})
+	require.Error(t, err)
+	var reqValErr *relaycommon.ParamOverrideRequestValueError
+	assert.False(t, errors.As(err, &reqValErr), "internal contextJSON mismatch must stay a channel config error, not a 400 request error")
+	apiErr := newAPIErrorFromParamOverride(err)
+	assert.Equal(t, types.ErrorCodeChannelParamOverrideInvalid, apiErr.GetErrorCode())
+}

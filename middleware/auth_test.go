@@ -279,17 +279,25 @@ func TestTokenAuthRejectsKeysOfDeletedUser(t *testing.T) {
 			require.NoError(t, model.InitLogDB())
 			user := createMiddlewarePATUser(t, "deleted-key-owner", "deleted-key-owner-pat")
 			key := "deletedownerkey0123456789abcdefghijklmnopqrstuvwx"
+			allowIPs := "10.0.0.1"
 			require.NoError(t, model.DB.Create(&model.Token{
 				UserId: user.Id, Key: key, Name: "owner key", Status: common.TokenStatusEnabled,
-				ExpiredTime: -1, UnlimitedQuota: true,
+				ExpiredTime: -1, UnlimitedQuota: true, AllowIps: &allowIPs,
 			}).Error)
 
 			for _, path := range []string{"/v1/chat/completions", "/api/usage/token"} {
-				assert.Equal(t, http.StatusOK, request(path, key).Code, path)
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				req.Header.Set("Authorization", "Bearer sk-"+key)
+				req.Header.Set("Accept-Language", "zh-CN")
+				req.RemoteAddr = "10.0.0.1:12345"
+				resp := httptest.NewRecorder()
+				router.ServeHTTP(resp, req)
+				assert.Equal(t, http.StatusOK, resp.Code, path)
 			}
 			err := model.DeleteUserById(user.Id)
 			require.NoError(t, err)
 			for _, path := range []string{"/v1/chat/completions", "/api/usage/token"} {
+				// Even from a non-whitelisted IP, a deleted user's key must return 401.
 				response := request(path, key)
 				assert.Equal(t, http.StatusUnauthorized, response.Code, path)
 				assert.Contains(t, response.Body.String(), `"message":"无效的令牌`, path)

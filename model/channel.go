@@ -1014,13 +1014,49 @@ func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason
 		if !hasEnabledMultiKey(keys, channel.ChannelInfo.MultiKeyStatusList) {
 			channel.Status = common.ChannelStatusAutoDisabled
 			info := channel.GetOtherInfo()
-			info["status_reason"] = "All keys are disabled"
+			info["status_reason"] = allMultiKeysDisabledReason
 			info["status_time"] = common.GetTimestamp()
 			channel.SetOtherInfo(info)
 		} else if status == common.ChannelStatusEnabled {
 			channel.Status = common.ChannelStatusEnabled
 		}
 	}
+}
+
+const allMultiKeysDisabledReason = "All keys are disabled"
+
+// RestoreAutoDisabledMultiKeyChannel re-enables a multi-key channel that was
+// automatically disabled because all keys were disabled, once at least one key
+// is enabled again. Manually disabled channels (including tag disables) are
+// never auto-restored, and stale auto-ban counters are cleared on restore.
+func (channel *Channel) RestoreAutoDisabledMultiKeyChannel() bool {
+	if channel == nil || channel.Status != common.ChannelStatusAutoDisabled {
+		return false
+	}
+	if !channel.ChannelInfo.IsMultiKey || channel.ChannelInfo.MultiKeySize <= 0 {
+		return false
+	}
+	hasEnabled := false
+	for i := 0; i < channel.ChannelInfo.MultiKeySize; i++ {
+		if status, exists := channel.ChannelInfo.MultiKeyStatusList[i]; !exists || status == common.ChannelStatusEnabled {
+			hasEnabled = true
+			break
+		}
+	}
+	if !hasEnabled {
+		return false
+	}
+	info := channel.GetOtherInfo()
+	if info["status_reason"] != allMultiKeysDisabledReason {
+		return false
+	}
+	channel.Status = common.ChannelStatusEnabled
+	delete(info, "status_reason")
+	delete(info, "status_time")
+	delete(info, autoBanFailuresInfoKey)
+	delete(info, autoBanUntilInfoKey)
+	channel.SetOtherInfo(info)
+	return true
 }
 
 func hasEnabledMultiKey(keys []string, statusList map[int]int) bool {
@@ -1049,8 +1085,9 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	pollingLock.Lock()
 	defer pollingLock.Unlock()
 
+	var channelCache *Channel
 	if common.MemoryCacheEnabled {
-		channelCache, _ := CacheGetChannel(channelId)
+		channelCache, _ = CacheGetChannel(channelId)
 		if channelCache == nil {
 			return false
 		}
@@ -1059,33 +1096,8 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		if status == common.ChannelStatusAutoDisabled && channelCache.Status == common.ChannelStatusManuallyDisabled {
 			return false
 		}
-		if channelCache.ChannelInfo.IsMultiKey {
-			beforeStatus := channelCache.Status
-			// 如果是多Key模式，更新缓存中的状态
-			handlerMultiKeyUpdate(channelCache, usingKey, status, reason)
-			if status != common.ChannelStatusAutoDisabled {
-				info := channelCache.GetOtherInfo()
-				delete(info, autoBanUntilInfoKey)
-				delete(info, autoBanFailuresInfoKey)
-				channelCache.SetOtherInfo(info)
-			}
-			if beforeStatus != channelCache.Status {
-				CacheUpdateChannelStatus(channelId, channelCache.Status)
-			}
-			//CacheUpdateChannel(channelCache)
-			//return true
-		} else {
-			if status != common.ChannelStatusAutoDisabled {
-				info := channelCache.GetOtherInfo()
-				delete(info, autoBanUntilInfoKey)
-				delete(info, autoBanFailuresInfoKey)
-				channelCache.SetOtherInfo(info)
-			}
-			// 如果缓存渠道存在，且状态已是目标状态，直接返回
-			if channelCache.Status == status {
-				return false
-			}
-			CacheUpdateChannelStatus(channelId, status)
+		if !channelCache.ChannelInfo.IsMultiKey && channelCache.Status == status {
+			return false
 		}
 	}
 
@@ -1102,12 +1114,43 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	if err != nil {
 		return false
 	} else {
-		// Check the stored row too, since this node's cache may be stale.
+		// Check the stored row before mutating memory cache, since this node's
+		// cache may be stale relative to an admin's manual disable.
 		if status == common.ChannelStatusAutoDisabled && channel.Status == common.ChannelStatusManuallyDisabled {
+			if common.MemoryCacheEnabled && channelCache != nil && channelCache.Status != channel.Status {
+				CacheUpdateChannelStatus(channelId, channel.Status)
+			}
 			return false
 		}
 		if channel.Status == status {
+			if common.MemoryCacheEnabled && channelCache != nil && channelCache.Status != channel.Status {
+				CacheUpdateChannelStatus(channelId, channel.Status)
+			}
 			return false
+		}
+
+		if common.MemoryCacheEnabled && channelCache != nil {
+			if channelCache.ChannelInfo.IsMultiKey {
+				beforeStatus := channelCache.Status
+				handlerMultiKeyUpdate(channelCache, usingKey, status, reason)
+				if status != common.ChannelStatusAutoDisabled {
+					info := channelCache.GetOtherInfo()
+					delete(info, autoBanUntilInfoKey)
+					delete(info, autoBanFailuresInfoKey)
+					channelCache.SetOtherInfo(info)
+				}
+				if beforeStatus != channelCache.Status {
+					CacheUpdateChannelStatus(channelId, channelCache.Status)
+				}
+			} else {
+				if status != common.ChannelStatusAutoDisabled {
+					info := channelCache.GetOtherInfo()
+					delete(info, autoBanUntilInfoKey)
+					delete(info, autoBanFailuresInfoKey)
+					channelCache.SetOtherInfo(info)
+				}
+				CacheUpdateChannelStatus(channelId, status)
+			}
 		}
 
 		if channel.ChannelInfo.IsMultiKey {

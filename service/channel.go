@@ -83,6 +83,9 @@ func EnableChannel(channelId int, usingKey string, channelName string) {
 // error values, so the response codes count as upstream, and a local error
 // that wraps another relay error takes that error's source.
 func RelayErrorSource(err *types.NewAPIError) string {
+	if err == nil {
+		return ""
+	}
 	switch {
 	case types.IsChannelError(err):
 		return "channel"

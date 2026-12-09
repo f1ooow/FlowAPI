@@ -36,17 +36,10 @@ func ClassifyRelayRetry(c *gin.Context, relayErr *types.NewAPIError, responseCom
 	// Channel affinity must not block cross-channel failover: a sticky rule is a
 	// routing preference, not a reason to hand the client an upstream 5xx while
 	// healthy channels are still untried.
-	switch relayErr.GetErrorCode() {
-	case types.ErrorCodeInvalidRequest,
-		types.ErrorCodeReadRequestBodyFailed,
-		types.ErrorCodeConvertRequestFailed,
-		types.ErrorCodeCountTokenFailed,
-		types.ErrorCodeModelPriceError,
-		types.ErrorCodeInsufficientUserQuota,
-		types.ErrorCodePreConsumeTokenQuotaFailed:
+	switch RelayErrorSource(relayErr) {
+	case "local":
 		return RelayRetryDecision{Reason: "local_or_client_error"}
-	}
-	if types.IsChannelError(relayErr) {
+	case "channel":
 		return RelayRetryDecision{Retryable: true, AutoBanEligible: true, Reason: "channel_error"}
 	}
 	if relayErr.GetErrorCode() == types.ErrorCodeBadResponseBody {

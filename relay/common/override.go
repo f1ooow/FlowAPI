@@ -603,8 +603,10 @@ func checkSingleCondition(data []byte, contextJSON string, condition ConditionOp
 	// 处理负数索引
 	path := processNegativeIndex(data, condition.Path)
 	value := gjson.GetBytes(data, path)
+	fromContext := false
 	if !value.Exists() && contextJSON != "" {
 		value = gjson.Get(contextJSON, condition.Path)
+		fromContext = value.Exists()
 	}
 	if !value.Exists() {
 		if condition.PassMissingKey {
@@ -622,10 +624,12 @@ func checkSingleCondition(data []byte, contextJSON string, condition ConditionOp
 
 	result, err := compareGjsonValues(value, targetValue, strings.ToLower(condition.Mode))
 	if err != nil {
-		var valueErr *ParamOverrideRequestValueError
-		if errors.As(err, &valueErr) {
-			valueErr.Path = condition.Path
-			return false, valueErr
+		if !fromContext {
+			var valueErr *ParamOverrideRequestValueError
+			if errors.As(err, &valueErr) {
+				valueErr.Path = condition.Path
+				return false, valueErr
+			}
 		}
 		return false, fmt.Errorf("comparison failed for path %s: %v", condition.Path, err)
 	}
