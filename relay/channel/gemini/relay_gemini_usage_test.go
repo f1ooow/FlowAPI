@@ -745,6 +745,8 @@ func TestGeminiChatHandlerPromptOnlyUsageReplacesAudioCandidateDetail(t *testing
 	}{
 		{"audio replaces stale detail", []dto.GeminiPart{audioPart, audioPart, audioPart}, 8, 8},
 		{"image clears stale audio detail", []dto.GeminiPart{imagePart}, 1400, 0},
+		{"plain text clears stale audio detail", []dto.GeminiPart{{Text: "plain text answer only"}}, 6, 0},
+		{"mixed text and audio sums both and keeps audio detail", []dto.GeminiPart{{Text: "intro"}, audioPart, audioPart, audioPart}, 10, 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())

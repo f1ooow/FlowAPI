@@ -286,6 +286,49 @@ func (d InputTokenDetails) CacheCreationTokensTotal() int {
 	return total
 }
 
+// MergeNonZeroInto copies positive input token detail fields from d into dst
+// where dst is zero.
+func (d *InputTokenDetails) MergeNonZeroInto(dst *InputTokenDetails) {
+	if d == nil || dst == nil {
+		return
+	}
+	if dst.CachedTokens == 0 && d.CachedTokens > 0 {
+		dst.CachedTokens = d.CachedTokens
+	}
+	if dst.CachedCreationTokens == 0 && d.CachedCreationTokens > 0 {
+		dst.CachedCreationTokens = d.CachedCreationTokens
+	}
+	if dst.CacheWriteTokens == 0 && d.CacheWriteTokens > 0 {
+		dst.CacheWriteTokens = d.CacheWriteTokens
+	}
+	if dst.CacheCreationInputTokens == 0 && d.CacheCreationInputTokens > 0 {
+		dst.CacheCreationInputTokens = d.CacheCreationInputTokens
+	}
+	if dst.TextTokens == 0 && d.TextTokens > 0 {
+		dst.TextTokens = d.TextTokens
+	}
+	if dst.ImageTokens == 0 && d.ImageTokens > 0 {
+		dst.ImageTokens = d.ImageTokens
+	}
+	if dst.AudioTokens == 0 && d.AudioTokens > 0 {
+		dst.AudioTokens = d.AudioTokens
+	}
+}
+
+// CopyInto copies all input token detail fields from d into dst.
+func (d *InputTokenDetails) CopyInto(dst *InputTokenDetails) {
+	if d == nil || dst == nil {
+		return
+	}
+	dst.CachedTokens = d.CachedTokens
+	dst.CachedCreationTokens = d.CachedCreationTokens
+	dst.CacheWriteTokens = d.CacheWriteTokens
+	dst.CacheCreationInputTokens = d.CacheCreationInputTokens
+	dst.TextTokens = d.TextTokens
+	dst.ImageTokens = d.ImageTokens
+	dst.AudioTokens = d.AudioTokens
+}
+
 type OutputTokenDetails struct {
 	TextTokens      int `json:"text_tokens"`
 	AudioTokens     int `json:"audio_tokens"`

@@ -1296,10 +1296,88 @@ func TestTextQuotaSummary_ClaudeCacheOnlyUsageIsBillable(t *testing.T) {
 		TotalTokens:           0,
 	}
 	assert.False(t, sEmpty.hasBillableUsage())
+
+	sLegacy := textQuotaSummary{
+		LegacyClaudeDerived:   true,
+		TotalTokens:           0,
+		CacheCreationTokens5m: 300,
+	}
+	assert.True(t, sLegacy.hasBillableUsage())
 }
 
 func TestInputTokenDetails_CacheCreationInputTokensTotal(t *testing.T) {
 	assert.Equal(t, 120, dto.InputTokenDetails{CacheCreationInputTokens: 120}.CacheCreationTokensTotal())
 	assert.Equal(t, 200, dto.InputTokenDetails{CacheWriteTokens: 200, CacheCreationInputTokens: 120}.CacheCreationTokensTotal())
 	assert.Equal(t, 0, dto.InputTokenDetails{CacheCreationInputTokens: -5}.CacheCreationTokensTotal())
+}
+
+func TestCalculateTextQuotaSummary_OpenAIBillingUsagePreservesInputTokensDetailsCacheCreation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	relayInfo := &relaycommon.RelayInfo{
+		RelayFormat:             types.RelayFormatOpenAIResponses,
+		FinalRequestRelayFormat: types.RelayFormatOpenAIResponses,
+		OriginModelName:         "gpt-5",
+		PriceData: hosttypes.PriceData{
+			ModelRatio:         1,
+			CompletionRatio:    4,
+			CacheRatio:         0.1,
+			CacheCreationRatio: 1.25,
+			GroupRatioInfo:     hosttypes.GroupRatioInfo{GroupRatio: 1},
+		},
+		StartTime: time.Now(),
+	}
+
+	raw := &dto.Usage{
+		InputTokens:  1000,
+		OutputTokens: 100,
+		TotalTokens:  1100,
+		InputTokensDetails: &dto.InputTokenDetails{
+			CacheCreationInputTokens: 400,
+		},
+	}
+	usage := &dto.Usage{
+		PromptTokens:     1000,
+		CompletionTokens: 100,
+		TotalTokens:      1100,
+		BillingUsage:     dto.NewOpenAIResponsesBillingUsage(raw),
+	}
+
+	summary := calculateTextQuotaSummary(ctx, relayInfo, effectiveBillingUsage(usage))
+	assert.Equal(t, 400, summary.CacheCreationTokens)
+	// 600*1 + 400*1.25 + 100*4 = 600 + 500 + 400 = 1500
+	assert.Equal(t, 1500, summary.Quota)
+}
+
+func TestCalculateTextQuotaSummary_SyncedBillingUsageReflectsEstimatedOutput(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	relayInfo := &relaycommon.RelayInfo{
+		RelayFormat:             types.RelayFormatClaude,
+		FinalRequestRelayFormat: types.RelayFormatClaude,
+		OriginModelName:         "claude-opus-4-7",
+		PriceData: hosttypes.PriceData{
+			ModelRatio:      1,
+			CompletionRatio: 5,
+			GroupRatioInfo:  hosttypes.GroupRatioInfo{GroupRatio: 1},
+		},
+		StartTime: time.Now(),
+	}
+	billing := dto.NewClaudeMessagesBillingUsage(&dto.ClaudeUsage{
+		InputTokens:  42,
+		OutputTokens: 23,
+	})
+	billing.Estimated = true
+	usage := &dto.Usage{
+		PromptTokens:     42,
+		CompletionTokens: 23,
+		TotalTokens:      65,
+		UsageSemantic:    "anthropic",
+		BillingUsage:     billing,
+	}
+
+	summary := calculateTextQuotaSummary(ctx, relayInfo, effectiveBillingUsage(usage))
+	assert.Equal(t, 23, summary.CompletionTokens)
+	// 42*1 + 23*5 = 157
+	assert.Equal(t, 157, summary.Quota)
 }

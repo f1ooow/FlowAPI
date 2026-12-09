@@ -53,3 +53,33 @@ func TestApplyThinkingConfigMapsGemini4ReasoningEffort(t *testing.T) {
 	assert.True(t, req.GenerationConfig.ThinkingConfig.IncludeThoughts)
 	assert.Equal(t, "xhigh", info.ReasoningEffort)
 }
+
+func TestApplyThinkingConfigMapsExplicitEffortWhenAdapterDisabled(t *testing.T) {
+	req := &dto.GeminiChatRequest{}
+	info := &convmeta.Values{
+		UpstreamModelName:   "gemini-4-argon",
+		ChannelMetaAttached: true,
+		Options: &convmeta.Options{
+			Gemini: convmeta.GeminiOptions{ThinkingAdapterEnabled: false},
+		},
+	}
+	ApplyThinkingConfig(req, info, dto.GeneralOpenAIRequest{ReasoningEffort: "minimal"})
+	require.NotNil(t, req.GenerationConfig.ThinkingConfig)
+	assert.Equal(t, "low", req.GenerationConfig.ThinkingConfig.ThinkingLevel)
+	assert.Equal(t, "low", info.ReasoningEffort)
+
+	req2 := &dto.GeminiChatRequest{
+		GenerationConfig: dto.GeminiChatGenerationConfig{
+			ThinkingConfig: &dto.GeminiThinkingConfig{ThinkingLevel: "HIGH"},
+		},
+	}
+	info2 := &convmeta.Values{
+		UpstreamModelName:   "gemini-3.8-flash",
+		ChannelMetaAttached: true,
+		Options: &convmeta.Options{
+			Gemini: convmeta.GeminiOptions{ThinkingAdapterEnabled: false},
+		},
+	}
+	ApplyThinkingConfig(req2, info2)
+	assert.Equal(t, "high", info2.ReasoningEffort)
+}

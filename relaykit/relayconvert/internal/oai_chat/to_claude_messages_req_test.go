@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -235,6 +236,48 @@ func TestOpenAIChatRequestToClaudeMessagesMergesAdjacentAssistantToolCalls(t *te
 			}
 			assert.Equal(t, tt.wantTexts, texts)
 			assert.Equal(t, tt.wantToolUses, toolUses)
+		})
+	}
+}
+
+func TestOpenAIUsageToClaudeUsage_CacheCreationInputTokensDoesNotDoubleCount(t *testing.T) {
+	claudeUsage := buildClaudeUsageFromOpenAIUsage(&dto.Usage{
+		PromptTokens:     1000,
+		CompletionTokens: 50,
+		PromptTokensDetails: dto.InputTokenDetails{
+			CachedTokens:             200,
+			CacheCreationInputTokens: 300,
+		},
+	})
+	require.NotNil(t, claudeUsage)
+	assert.Equal(t, 500, claudeUsage.InputTokens, "input_tokens must exclude cached and cache_creation_input_tokens")
+	assert.Equal(t, 200, claudeUsage.CacheReadInputTokens)
+	assert.Equal(t, 300, claudeUsage.CacheCreationInputTokens)
+	assert.Equal(t, 50, claudeUsage.OutputTokens)
+}
+
+func TestChatToClaudeAdaptiveThinkingNotOverwrittenByReasoningEffort(t *testing.T) {
+	meta := &convmeta.Values{
+		Options: &convmeta.Options{
+			Claude: convmeta.ClaudeOptions{ThinkingAdapterEnabled: true},
+		},
+	}
+	for _, model := range []string{"claude-opus-4-7", "claude-opus-5-5-thinking"} {
+		t.Run(model, func(t *testing.T) {
+			maxTokens := uint(4096)
+			req := dto.GeneralOpenAIRequest{
+				Model:           model,
+				MaxTokens:       &maxTokens,
+				ReasoningEffort: "high",
+				Messages:        []dto.Message{{Role: "user", Content: "hi"}},
+			}
+			got, err := OpenAIChatRequestToClaudeMessages(context.Background(), meta, req)
+			require.NoError(t, err)
+			require.NotNil(t, got.Thinking)
+			assert.Equal(t, "adaptive", got.Thinking.Type)
+			assert.Nil(t, got.Thinking.BudgetTokens)
+			assert.JSONEq(t, `{"effort":"high"}`, string(got.OutputConfig))
+			assert.Nil(t, got.Temperature)
 		})
 	}
 }

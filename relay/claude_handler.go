@@ -62,12 +62,15 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			strings.HasPrefix(request.Model, "claude-sonnet-5")) {
 		request.Model = baseModel
 		var priorBlockBinding json.RawMessage
+		var priorExtra map[string]json.RawMessage
 		if request.Thinking != nil {
 			priorBlockBinding = request.Thinking.BlockBinding
+			priorExtra = request.Thinking.Extra
 		}
 		request.Thinking = &dto.Thinking{
 			Type:         "adaptive",
 			BlockBinding: priorBlockBinding,
+			Extra:        priorExtra,
 		}
 		request.OutputConfig = json.RawMessage(fmt.Sprintf(`{"effort":"%s"}`, effortLevel))
 		if strings.HasPrefix(request.Model, "claude-opus-4-7") ||

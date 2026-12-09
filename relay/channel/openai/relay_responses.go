@@ -197,11 +197,7 @@ func applyResponsesUsage(dst, src *dto.Usage) {
 	if src.TotalTokens != 0 {
 		dst.TotalTokens = src.TotalTokens
 	}
-	if src.InputTokensDetails != nil {
-		dst.PromptTokensDetails.CachedTokens = src.InputTokensDetails.CachedTokens
-		dst.PromptTokensDetails.CacheWriteTokens = src.InputTokensDetails.CacheWriteTokens
-		dst.PromptTokensDetails.CacheCreationInputTokens = src.InputTokensDetails.CacheCreationInputTokens
-	}
+	src.InputTokensDetails.CopyInto(&dst.PromptTokensDetails)
 	if src.OutputTokensDetails != nil && src.OutputTokensDetails.ReasoningTokens > 0 {
 		dst.CompletionTokenDetails.ReasoningTokens = src.OutputTokensDetails.ReasoningTokens
 	}

@@ -55,7 +55,7 @@ func patchGeminiZeroCompletionUsage(c *gin.Context, info *relaycommon.RelayInfo,
 	}
 	estimated := service.ResponseText2Usage(c, responseText, info.UpstreamModelName, usage.PromptTokens)
 	usage.CompletionTokens = estimated.CompletionTokens
-	usedInline := inlineOutput.fillZeroCompletion(usage)
+	inlineOutput.addEstimatedCompletion(usage)
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	// Settlement prefers BillingUsage, so fill the missing completion in the
 	// original upstream dialect without discarding cache or modality details.
@@ -65,15 +65,13 @@ func patchGeminiZeroCompletionUsage(c *gin.Context, info *relaycommon.RelayInfo,
 		metadata := cloned.GeminiUsageMetadata
 		metadata.CandidatesTokenCount = usage.CompletionTokens
 		metadata.TotalTokenCount = metadata.PromptTokenCount + metadata.ToolUsePromptTokenCount + metadata.CandidatesTokenCount + metadata.ThoughtsTokenCount
-		if usedInline {
-			// Settlement sums every AUDIO entry, so the inline estimate replaces
-			// any upstream AUDIO entry (or clears it when only images were estimated).
-			metadata.CandidatesTokensDetails = slices.DeleteFunc(metadata.CandidatesTokensDetails, func(detail dto.GeminiPromptTokensDetails) bool {
-				return strings.EqualFold(strings.TrimSpace(detail.Modality), "AUDIO")
-			})
-			if audioTokens := usage.CompletionTokenDetails.AudioTokens; audioTokens > 0 {
-				metadata.CandidatesTokensDetails = append(metadata.CandidatesTokensDetails, dto.GeminiPromptTokensDetails{Modality: "AUDIO", TokenCount: audioTokens})
-			}
+		// Settlement sums every AUDIO entry, so replace any stale upstream AUDIO
+		// entry with the inline audio estimate (or clear it when no audio was estimated).
+		metadata.CandidatesTokensDetails = slices.DeleteFunc(metadata.CandidatesTokensDetails, func(detail dto.GeminiPromptTokensDetails) bool {
+			return strings.EqualFold(strings.TrimSpace(detail.Modality), "AUDIO")
+		})
+		if audioTokens := usage.CompletionTokenDetails.AudioTokens; audioTokens > 0 {
+			metadata.CandidatesTokensDetails = append(metadata.CandidatesTokensDetails, dto.GeminiPromptTokensDetails{Modality: "AUDIO", TokenCount: audioTokens})
 		}
 		usage.BillingUsage = cloned
 	} else {
@@ -122,7 +120,7 @@ func buildUsageFromGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, r
 	var inlineOutput geminiInlineOutput
 	inlineOutput.observe(response)
 	usage := service.ResponseText2Usage(c, geminiResponseUsageText(response), info.UpstreamModelName, info.GetEstimatePromptTokens())
-	if inlineOutput.fillZeroCompletion(usage) {
+	if inlineOutput.addEstimatedCompletion(usage) {
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	}
 	attachEstimatedGeminiBillingUsage(usage)
@@ -191,16 +189,16 @@ func (o geminiInlineOutput) estimate() (completionTokens int, audioTokens int) {
 	return completionTokens, audioTokens
 }
 
-// fillZeroCompletion uses the inline estimate when usage has no completion
-// tokens, recording the audio part as audio output so tiered expressions price
-// it with ao. It reports whether the estimate was applied.
-func (o geminiInlineOutput) fillZeroCompletion(usage *dto.Usage) bool {
+// addEstimatedCompletion adds inline image/audio estimates onto usage's
+// completion tokens (with saturation), recording audio tokens so tiered
+// expressions price them with ao. It reports whether any inline tokens were added.
+func (o geminiInlineOutput) addEstimatedCompletion(usage *dto.Usage) bool {
 	completionTokens, audioTokens := o.estimate()
-	if completionTokens == 0 || usage.CompletionTokens != 0 {
+	if completionTokens == 0 || usage == nil {
 		return false
 	}
-	usage.CompletionTokens = completionTokens
-	usage.CompletionTokenDetails.AudioTokens = audioTokens
+	usage.CompletionTokens = common.QuotaFromFloat(float64(usage.CompletionTokens) + float64(completionTokens))
+	usage.CompletionTokenDetails.AudioTokens = min(audioTokens, usage.CompletionTokens)
 	return true
 }
 
@@ -308,7 +306,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		} else {
 			usage = &dto.Usage{}
 		}
-		if inlineOutput.fillZeroCompletion(usage) {
+		if inlineOutput.addEstimatedCompletion(usage) {
 			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 			common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
 		}

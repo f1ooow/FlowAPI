@@ -179,21 +179,40 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 	}
 
 	if textRequest.ReasoningEffort != "" {
-		switch textRequest.ReasoningEffort {
-		case "low":
-			claudeRequest.Thinking = &dto.Thinking{
-				Type:         "enabled",
-				BudgetTokens: kitutil.GetPointer[int](1280),
+		isAdaptiveOnly := strings.HasPrefix(claudeRequest.Model, "claude-opus-4-7") ||
+			strings.HasPrefix(claudeRequest.Model, "claude-opus-4-8") ||
+			strings.HasPrefix(claudeRequest.Model, "claude-opus-5") ||
+			strings.HasPrefix(claudeRequest.Model, "claude-sonnet-5")
+		if (claudeRequest.Thinking != nil && claudeRequest.Thinking.Type == "adaptive") || isAdaptiveOnly {
+			if claudeRequest.Thinking == nil {
+				claudeRequest.Thinking = &dto.Thinking{Type: "adaptive", Display: "summarized"}
 			}
-		case "medium":
-			claudeRequest.Thinking = &dto.Thinking{
-				Type:         "enabled",
-				BudgetTokens: kitutil.GetPointer[int](2048),
+			if isAdaptiveOnly {
+				claudeRequest.Thinking.Display = "summarized"
+				claudeRequest.Temperature = nil
+				claudeRequest.TopP = nil
+				claudeRequest.TopK = nil
 			}
-		case "high":
-			claudeRequest.Thinking = &dto.Thinking{
-				Type:         "enabled",
-				BudgetTokens: kitutil.GetPointer[int](4096),
+			if canonical, ok := reasoning.CanonicalEffort(textRequest.ReasoningEffort); ok {
+				claudeRequest.OutputConfig = json.RawMessage(fmt.Sprintf(`{"effort":"%s"}`, canonical))
+			}
+		} else {
+			switch textRequest.ReasoningEffort {
+			case "low":
+				claudeRequest.Thinking = &dto.Thinking{
+					Type:         "enabled",
+					BudgetTokens: kitutil.GetPointer[int](1280),
+				}
+			case "medium":
+				claudeRequest.Thinking = &dto.Thinking{
+					Type:         "enabled",
+					BudgetTokens: kitutil.GetPointer[int](2048),
+				}
+			case "high":
+				claudeRequest.Thinking = &dto.Thinking{
+					Type:         "enabled",
+					BudgetTokens: kitutil.GetPointer[int](4096),
+				}
 			}
 		}
 	}

@@ -164,16 +164,7 @@ func ResponseGeminiChat2OpenAI(id string, created int64, response *dto.GeminiCha
 			choice.Message.SetStringContent(content.String())
 		}
 		if candidate.FinishReason != nil {
-			switch *candidate.FinishReason {
-			case "STOP":
-				choice.FinishReason = types.FinishReasonStop
-			case "MAX_TOKENS":
-				choice.FinishReason = types.FinishReasonLength
-			case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "OTHER":
-				choice.FinishReason = types.FinishReasonContentFilter
-			default:
-				choice.FinishReason = types.FinishReasonContentFilter
-			}
+			choice.FinishReason = openAIFinishReasonFromGemini(*candidate.FinishReason)
 		}
 		if isToolCall {
 			choice.FinishReason = types.FinishReasonToolCalls
@@ -217,16 +208,8 @@ func StreamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*d
 		}
 		isThought := false
 		if candidate.FinishReason != nil && *candidate.FinishReason != "" && *candidate.FinishReason != "FINISH_REASON_UNSPECIFIED" {
-			switch *candidate.FinishReason {
-			case "STOP":
-				choice.FinishReason = &types.FinishReasonStop
-			case "MAX_TOKENS":
-				choice.FinishReason = &types.FinishReasonLength
-			case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "OTHER":
-				choice.FinishReason = &types.FinishReasonContentFilter
-			default:
-				choice.FinishReason = &types.FinishReasonContentFilter
-			}
+			mapped := openAIFinishReasonFromGemini(*candidate.FinishReason)
+			choice.FinishReason = &mapped
 		}
 		for _, part := range candidate.Content.Parts {
 			if part.InlineData != nil {
@@ -397,5 +380,18 @@ func geminiResponseToolCall(item *dto.GeminiPart) *dto.ToolCallResponse {
 			Arguments: string(argsBytes),
 			Name:      item.FunctionCall.FunctionName,
 		},
+	}
+}
+
+func openAIFinishReasonFromGemini(reason string) string {
+	switch reason {
+	case "STOP":
+		return types.FinishReasonStop
+	case "MAX_TOKENS", "CONTINUATION":
+		return types.FinishReasonLength
+	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "OTHER":
+		return types.FinishReasonContentFilter
+	default:
+		return types.FinishReasonContentFilter
 	}
 }
