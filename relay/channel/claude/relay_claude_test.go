@@ -538,3 +538,31 @@ func TestClaudeThinkingTokensMappedToReasoningTokens(t *testing.T) {
 		assert.Equal(t, 0, claudeInfo.Usage.CompletionTokenDetails.ReasoningTokens)
 	})
 }
+
+func TestCompleteClaudeStreamUsage_PreservesFullyCachedPromptAndZeroOutputRefusal(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	info := &relaycommon.RelayInfo{
+		RelayFormat:     types.RelayFormatClaude,
+		OriginModelName: "claude-opus-4-7",
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "claude-opus-4-7"},
+	}
+	info.SetEstimatePromptTokens(500)
+
+	claudeInfo := &ClaudeResponseInfo{
+		Done: true,
+		Usage: &dto.Usage{
+			PromptTokens:     0,
+			CompletionTokens: 0,
+			PromptTokensDetails: dto.InputTokenDetails{
+				CachedTokens: 500,
+			},
+			UsageSemantic: "anthropic",
+		},
+	}
+
+	completeClaudeStreamUsage(c, info, claudeInfo)
+	assert.Equal(t, 0, claudeInfo.Usage.PromptTokens, "fully cached prompt must not backfill estimated prompt tokens")
+	assert.Equal(t, 0, claudeInfo.Usage.CompletionTokens, "zero-output refusal without streamed text must stay zero")
+	assert.Equal(t, 500, claudeInfo.Usage.PromptTokensDetails.CachedTokens)
+}

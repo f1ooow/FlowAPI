@@ -1275,3 +1275,25 @@ func TestAppendToolSurchargeLogInfoWritesOnlyStructuredFields(t *testing.T) {
 	assert.NotContains(t, other, "image_generation_call")
 	assert.NotContains(t, other, "image_generation_call_price")
 }
+
+func TestTextQuotaSummary_ClaudeCacheOnlyUsageIsBillable(t *testing.T) {
+	s := textQuotaSummary{
+		IsClaudeUsageSemantic: true,
+		TotalTokens:           0,
+		CacheTokens:           1000,
+	}
+	assert.True(t, s.hasBillableUsage())
+
+	sWrite := textQuotaSummary{
+		IsClaudeUsageSemantic: true,
+		TotalTokens:           0,
+		CacheCreationTokens5m: 500,
+	}
+	assert.True(t, sWrite.hasBillableUsage())
+
+	sEmpty := textQuotaSummary{
+		IsClaudeUsageSemantic: true,
+		TotalTokens:           0,
+	}
+	assert.False(t, sEmpty.hasBillableUsage())
+}
