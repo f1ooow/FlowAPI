@@ -487,3 +487,37 @@ func TestThinkingBlockBindingAndMultiAnthropicBetaHeaders(t *testing.T) {
 	CommonClaudeHeadersOperation(c, &outHeader, &relaycommon.RelayInfo{OriginModelName: "claude-opus-4-7"})
 	assert.Equal(t, "thinking-binding-controls-2026-08-01,interleaved-thinking-2025-05-14", outHeader.Get("anthropic-beta"))
 }
+
+func TestClaudeThinkingTokensMappedToReasoningTokens(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	info := &relaycommon.RelayInfo{
+		RelayFormat:     types.RelayFormatOpenAI,
+		OriginModelName: "claude-opus-4-7",
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "claude-opus-4-7"},
+	}
+
+	t.Run("non-stream maps and bounds thinking_tokens", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+		body := []byte(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-4-7","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":30,"output_tokens_details":{"thinking_tokens":18}}}`)
+		require.Nil(t, HandleClaudeResponseData(c, info, claudeInfo, nil, body))
+		assert.Equal(t, 30, claudeInfo.Usage.CompletionTokens)
+		assert.Equal(t, 18, claudeInfo.Usage.CompletionTokenDetails.ReasoningTokens)
+	})
+
+	t.Run("stream updates thinking_tokens on message_start and message_delta", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+		require.Nil(t, HandleStreamResponseData(c, info, claudeInfo, `{"type":"message_start","message":{"id":"msg_1","model":"claude-opus-4-7","usage":{"input_tokens":10,"output_tokens":12,"output_tokens_details":{"thinking_tokens":5}}}}`))
+		assert.Equal(t, 5, claudeInfo.Usage.CompletionTokenDetails.ReasoningTokens)
+
+		require.Nil(t, HandleStreamResponseData(c, info, claudeInfo, `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":40,"output_tokens_details":{"thinking_tokens":25}}}`))
+		assert.Equal(t, 25, claudeInfo.Usage.CompletionTokenDetails.ReasoningTokens)
+
+		require.Nil(t, HandleStreamResponseData(c, info, claudeInfo, `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":40,"output_tokens_details":{"thinking_tokens":0}}}`))
+		assert.Equal(t, 0, claudeInfo.Usage.CompletionTokenDetails.ReasoningTokens)
+	})
+}
