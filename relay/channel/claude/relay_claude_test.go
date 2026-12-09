@@ -1,12 +1,18 @@
 package claude
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -373,4 +379,62 @@ func TestOpenAIChatRequestToClaudeMessages_ClaudeOpus48ThinkingUsesAdaptiveHighE
 	require.Nil(t, claudeRequest.Temperature)
 	require.Nil(t, claudeRequest.TopP)
 	require.Nil(t, claudeRequest.TopK)
+}
+
+func TestClaudeStreamHandler_MidStreamErrorAfterOutputForwardsErrorAndBills(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 5
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	streamBody := strings.Join([]string{
+		`data: {"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":42,"output_tokens":0}}}`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial answer"}}`,
+		`data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`,
+		``,
+	}, "\n\n")
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := &relaycommon.RelayInfo{
+		RelayFormat:     types.RelayFormatClaude,
+		OriginModelName: "claude-sonnet-4-6",
+		IsStream:        true,
+		DisablePing:     true,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-6"},
+	}
+	info.SetEstimatePromptTokens(42)
+
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(streamBody)),
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+	}
+
+	usage, apiErr := ClaudeStreamHandler(c, resp, info)
+	require.Nil(t, apiErr, "mid-stream error after output must not return retryable error")
+	require.NotNil(t, usage)
+	assert.Equal(t, 42, usage.PromptTokens)
+	assert.Greater(t, usage.CompletionTokens, 0)
+	assert.Contains(t, w.Body.String(), `"type":"overloaded_error"`)
+	assert.True(t, info.StreamStatus.ResponseFailed())
+}
+
+func TestHandleStartedStreamError_StartedWithoutOutputSkipsRetry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := &relaycommon.RelayInfo{
+		RelayFormat:  types.RelayFormatClaude,
+		StreamStatus: relaycommon.NewStreamStatus(),
+	}
+	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+	streamErr := types.WithClaudeError(types.ClaudeError{Type: "overloaded_error", Message: "Overloaded"}, http.StatusInternalServerError)
+
+	usage, err := HandleStartedStreamError(c, info, claudeInfo, true, streamErr)
+	require.Nil(t, usage)
+	require.NotNil(t, err)
+	assert.True(t, types.IsSkipRetryError(err))
 }
