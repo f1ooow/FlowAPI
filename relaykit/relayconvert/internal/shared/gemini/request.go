@@ -157,18 +157,76 @@ func ApplyThinkingConfig(geminiRequest *dto.GeminiChatRequest, info convmeta.Met
 				ThinkingBudget: kitutil.GetPointer(0),
 			}
 		}
-	} else if _, level, ok := reasoning.TrimEffortSuffix(modelName); ok && level != "" {
+	} else if baseModel, level, ok := reasoning.TrimEffortSuffix(modelName); ok && level != "" {
+		mapped := level
+		if resolved, matched := GeminiThinkingLevelForEffort(baseModel, level); matched {
+			mapped = resolved
+		}
 		geminiRequest.GenerationConfig.ThinkingConfig = &dto.GeminiThinkingConfig{
 			IncludeThoughts: true,
-			ThinkingLevel:   level,
+			ThinkingLevel:   mapped,
 		}
-		info.SetReasoningEffort(level)
+		info.SetReasoningEffort(mapped)
 	} else if config := geminiRequest.GenerationConfig.ThinkingConfig; config != nil && config.ThinkingLevel != "" {
 		if canonical, ok := reasoning.CanonicalEffort(config.ThinkingLevel); ok {
 			info.SetReasoningEffort(canonical)
 		} else {
 			info.SetReasoningEffort(strings.TrimSpace(config.ThinkingLevel))
 		}
+	} else if len(oaiRequest) > 0 && oaiRequest[0].ReasoningEffort != "" && geminiRequest.GenerationConfig.ThinkingConfig == nil {
+		if mapped, ok := GeminiThinkingLevelForEffort(modelName, oaiRequest[0].ReasoningEffort); ok {
+			geminiRequest.GenerationConfig.ThinkingConfig = &dto.GeminiThinkingConfig{
+				IncludeThoughts: true,
+				ThinkingLevel:   mapped,
+			}
+			info.SetReasoningEffort(mapped)
+		}
+	}
+}
+
+// GeminiThinkingLevelForEffort maps a canonical reasoning effort to the
+// documented Gemini thinkingLevel for Gemini 3 and Gemini 4 model families.
+// Models outside those families return ("", false).
+func GeminiThinkingLevelForEffort(modelName string, rawEffort string) (string, bool) {
+	model := strings.ToLower(strings.TrimSpace(modelName))
+	effort, ok := reasoning.CanonicalEffort(rawEffort)
+	if !ok || effort == "" || effort == "none" {
+		return "", false
+	}
+	switch {
+	case strings.HasPrefix(model, "gemini-4-"):
+		switch effort {
+		case "minimal":
+			return "low", true
+		case "xhigh", "max":
+			if strings.HasPrefix(model, "gemini-4-neon") || strings.HasPrefix(model, "gemini-4-hydrogen") {
+				return "xhigh", true
+			}
+			return "high", true
+		default:
+			return effort, true
+		}
+	case strings.HasPrefix(model, "gemini-3.1-pro"), model == "gemini-pro-latest":
+		switch effort {
+		case "minimal":
+			return "low", true
+		case "xhigh", "max":
+			return "high", true
+		default:
+			return effort, true
+		}
+	case strings.HasPrefix(model, "gemini-3-pro"):
+		if effort == "minimal" || effort == "low" {
+			return "low", true
+		}
+		return "high", true
+	case strings.HasPrefix(model, "gemini-3"):
+		if effort == "xhigh" || effort == "max" {
+			return "high", true
+		}
+		return effort, true
+	default:
+		return "", false
 	}
 }
 
