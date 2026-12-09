@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -264,4 +265,88 @@ func TestOaiResponsesStreamHandlerDoesNotCountPartialImageEvent(t *testing.T) {
 	)
 
 	assert.Equal(t, 0, info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolImageGeneration].CallCount)
+}
+
+func TestOaiResponsesStreamHandlerMissingUsageEstimation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		constant.StreamingTimeout = oldTimeout
+	})
+
+	const model = "gpt-4o"
+	const summary = "Inspect the repository before editing."
+	const arguments = `{"command":["bash","-lc","ls"]}`
+
+	for _, tc := range []struct {
+		name           string
+		events         []string
+		wantPrompt     int
+		wantCompletion int
+	}{
+		{
+			name: "tool call stream cut before terminal usage",
+			events: []string{
+				`{"type":"response.created","response":{"status":"in_progress"}}`,
+				`{"type":"response.reasoning_summary_text.delta","delta":"` + summary + `"}`,
+				`{"type":"response.function_call_arguments.delta","delta":"{\"command\":[\"bash\",\"-lc\",\"ls\"]}"}`,
+				`{"type":"response.output_item.done","item":{"type":"function_call","name":"shell"}}`,
+			},
+			wantPrompt:     100,
+			wantCompletion: service.CountTextToken(summary+arguments, model),
+		},
+		{
+			name: "incomplete without usage bills the prompt",
+			events: []string{
+				`{"type":"response.created","response":{"status":"in_progress"}}`,
+				`{"type":"response.incomplete","response":{"status":"incomplete"}}`,
+			},
+			wantPrompt: 100,
+		},
+		{
+			name: "completed without usage estimates from terminal output",
+			events: []string{
+				`{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"final answer"}]}]}}`,
+			},
+			wantPrompt:     100,
+			wantCompletion: service.CountTextToken("final answer", model),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var body strings.Builder
+			for _, event := range tc.events {
+				body.WriteString("data: ")
+				body.WriteString(event)
+				body.WriteString("\n\n")
+			}
+
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			c.Set(common.RequestIdKey, "responses-missing-usage-test")
+
+			info := &relaycommon.RelayInfo{
+				OriginModelName: model,
+				DisablePing:     true,
+				ChannelMeta: &relaycommon.ChannelMeta{
+					UpstreamModelName: model,
+				},
+			}
+			info.SetEstimatePromptTokens(100)
+
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(body.String())),
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			}
+
+			usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Equal(t, tc.wantPrompt, usage.PromptTokens)
+			assert.Equal(t, tc.wantCompletion, usage.CompletionTokens)
+			assert.Equal(t, tc.wantPrompt+tc.wantCompletion, usage.TotalTokens)
+		})
+	}
 }

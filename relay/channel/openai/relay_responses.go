@@ -84,6 +84,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	var responseTextBuilder strings.Builder
 	imageCounter := &relaycommon.ImageGenerationCallCounter{}
 	imageCommitted := false
+	started := false
 
 	streamErr := helper.StreamScannerHandlerWithGate(c, resp, info, helper.StreamProtocolOpenAIResponses, func(data string, sr *helper.StreamResult) {
 
@@ -94,6 +95,8 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			sr.Error(err)
 			return
 		}
+		started = true
+		observeResponsesStreamOutcome(info.StreamStatus, &streamResponse)
 		sendResponsesStreamData(c, streamResponse, data)
 		switch streamResponse.Type {
 		case "response.completed", "response.done":
@@ -112,6 +115,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 						usage.PromptTokensDetails.CachedTokens = streamResponse.Response.Usage.InputTokensDetails.CachedTokens
 						usage.PromptTokensDetails.CacheWriteTokens = streamResponse.Response.Usage.InputTokensDetails.CacheWriteTokens
 					}
+				}
+				if responseTextBuilder.Len() == 0 {
+					responseTextBuilder.WriteString(service.ExtractOutputTextFromResponses(streamResponse.Response))
 				}
 				if !imageCommitted {
 					if relaycommon.IsNonBillableResponsesStatus(streamResponse.Response.Status) {
@@ -132,13 +138,18 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				imageCommitted = true
 			}
 		case "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
+			if streamResponse.Response != nil && responseTextBuilder.Len() == 0 {
+				responseTextBuilder.WriteString(service.ExtractOutputTextFromResponses(streamResponse.Response))
+			}
 			if !imageCommitted {
 				imageCounter.Reset()
 				imageCounter.Commit(info)
 				imageCommitted = true
 			}
-		case "response.output_text.delta":
-			// 处理输出文本
+		case "response.output_text.delta", "response.function_call_arguments.delta",
+			"response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.refusal.delta":
+			// Every delta kind here is generated output that upstream bills as
+			// output tokens, so all of them feed the missing-usage estimate.
 			responseTextBuilder.WriteString(streamResponse.Delta)
 		case dto.ResponsesOutputTypeItemDone:
 			if streamResponse.Item != nil {
@@ -171,11 +182,37 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		}
 	}
 
-	if usage.PromptTokens == 0 && usage.CompletionTokens != 0 {
+	// Upstream bills the prompt as soon as it starts generating, so a stream
+	// that produced any event but no usage still owes its input tokens unless
+	// upstream reported an explicit failure.
+	billsPrompt := usage.CompletionTokens != 0 || (started && !info.StreamStatus.ResponseFailed())
+	if usage.PromptTokens == 0 && billsPrompt {
 		usage.PromptTokens = info.GetEstimatePromptTokens()
 	}
 
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 
 	return usage, nil
+}
+
+func observeResponsesStreamOutcome(status *relaycommon.StreamStatus, event *dto.ResponsesStreamResponse) {
+	if status == nil || event == nil {
+		return
+	}
+	switch event.Type {
+	case "response.completed", "response.done":
+		if event.Response != nil && relaycommon.IsNonBillableResponsesStatus(event.Response.Status) {
+			status.MarkFailed("", "", 0)
+			return
+		}
+		status.MarkCompleted()
+	case "response.failed":
+		status.MarkFailed("", "", 0)
+	case "response.incomplete":
+		status.MarkIncomplete("")
+	case "response.cancelled", "response.canceled":
+		status.MarkCancelled()
+	case "error", "response.error":
+		status.MarkFailed("", "", 0)
+	}
 }
