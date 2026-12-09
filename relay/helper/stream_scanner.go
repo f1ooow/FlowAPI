@@ -191,6 +191,11 @@ func streamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	scanner.Split(bufio.ScanLines)
 	if !gateEnabled {
+		// Finish the request keepalive before changing headers. The scanner owns
+		// subsequent ping and data writes through its shared write mutex.
+		if writer, ok := c.Writer.(*streamKeepAliveWriter); ok {
+			writer.stop()
+		}
 		copyCodexSSEHeaders(c, resp)
 		SetEventStreamHeaders(c)
 	}
@@ -310,6 +315,9 @@ func streamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		// scanner must stop.
 		commitBufferedStream := func() bool {
 			writeMutex.Lock()
+			if writer, ok := c.Writer.(*streamKeepAliveWriter); ok {
+				writer.stop()
+			}
 			copyCodexSSEHeaders(c, resp)
 			SetEventStreamHeaders(c)
 			info.StreamStatus.MarkCommitted()
