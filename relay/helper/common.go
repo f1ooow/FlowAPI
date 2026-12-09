@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -19,13 +20,17 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// streamKeepAliveWriter 在业务写入前保活，写入开始时等待心跳退出。
+// streamKeepAliveWriter 在业务写入前保活，写入或修改响应头开始时等待心跳退出。
+// businessCommitted 仅在业务代码真正写出响应后置位，保活心跳本身不计作已提交业务响应。
 type streamKeepAliveWriter struct {
 	gin.ResponseWriter
-	mutex       sync.Mutex
-	cancel      context.CancelFunc
-	done        chan struct{}
-	pingContext *gin.Context
+	mutex             sync.Mutex
+	ctx               context.Context
+	cancel            context.CancelFunc
+	done              chan struct{}
+	pingContext       *gin.Context
+	headersSet        bool
+	businessCommitted atomic.Bool
 }
 
 func (writer *streamKeepAliveWriter) stop() {
@@ -37,27 +42,37 @@ func (writer *streamKeepAliveWriter) Unwrap() http.ResponseWriter {
 	return writer.ResponseWriter
 }
 
+func (writer *streamKeepAliveWriter) Header() http.Header {
+	writer.stop()
+	return writer.ResponseWriter.Header()
+}
+
 func (writer *streamKeepAliveWriter) Write(data []byte) (int, error) {
+	writer.businessCommitted.Store(true)
 	writer.stop()
 	return writer.ResponseWriter.Write(data)
 }
 
 func (writer *streamKeepAliveWriter) WriteString(data string) (int, error) {
+	writer.businessCommitted.Store(true)
 	writer.stop()
 	return writer.ResponseWriter.WriteString(data)
 }
 
 func (writer *streamKeepAliveWriter) WriteHeader(status int) {
+	writer.businessCommitted.Store(true)
 	writer.stop()
 	writer.ResponseWriter.WriteHeader(status)
 }
 
 func (writer *streamKeepAliveWriter) WriteHeaderNow() {
+	writer.businessCommitted.Store(true)
 	writer.stop()
 	writer.ResponseWriter.WriteHeaderNow()
 }
 
 func (writer *streamKeepAliveWriter) Flush() {
+	writer.businessCommitted.Store(true)
 	writer.stop()
 	writer.ResponseWriter.Flush()
 }
@@ -83,16 +98,69 @@ func (writer *streamKeepAliveWriter) Written() bool {
 func (writer *streamKeepAliveWriter) ping() error {
 	writer.mutex.Lock()
 	defer writer.mutex.Unlock()
+	if writer.ctx.Err() != nil {
+		return nil
+	}
+	if !writer.headersSet && !writer.ResponseWriter.Written() {
+		SetEventStreamHeaders(writer.pingContext)
+		writer.headersSet = true
+	}
 	return PingData(writer.pingContext)
 }
 
+func findStreamKeepAliveWriter(w http.ResponseWriter) *streamKeepAliveWriter {
+	for w != nil {
+		if ka, ok := w.(*streamKeepAliveWriter); ok {
+			return ka
+		}
+		unwrapper, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return nil
+		}
+		w = unwrapper.Unwrap()
+	}
+	return nil
+}
+
+func stopStreamKeepAlive(c *gin.Context) {
+	if c == nil || c.Writer == nil {
+		return
+	}
+	if writer := findStreamKeepAliveWriter(c.Writer); writer != nil {
+		writer.stop()
+	}
+}
+
+// ResponseCommitted reports whether client-visible business output has been
+// committed for this attempt. Keepalive-only SSE comments written before a
+// handler commits do not block pre-commit retries or channel failover.
+func ResponseCommitted(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if info != nil && info.IsStream && info.StreamStatus.GateEnabled() {
+		return info.StreamStatus.IsCommitted()
+	}
+	if c == nil || c.Writer == nil {
+		return false
+	}
+	if writer := findStreamKeepAliveWriter(c.Writer); writer != nil {
+		return writer.businessCommitted.Load()
+	}
+	return c.Writer.Written()
+}
+
 // StartStreamKeepAlive 按 interval 发送心跳，覆盖请求准备和重试；业务写入开始后交给流处理器。
+// SSE 响应头推迟到首次真实心跳写出时设置，避免未心跳即失败的 JSON 报错残留 SSE 头部。
 // 内层请求复用外层的保活，内层清理不会提前结束它。
 func StartStreamKeepAlive(c *gin.Context, interval time.Duration) func() {
-	if previous, ok := c.Writer.(*streamKeepAliveWriter); ok {
+	var priorCommitted bool
+	var hasPrior bool
+	if previous := findStreamKeepAliveWriter(c.Writer); previous != nil {
 		select {
 		case <-previous.done:
-			c.Writer = previous.ResponseWriter
+			priorCommitted = previous.businessCommitted.Load()
+			hasPrior = true
+			if c.Writer == previous {
+				c.Writer = previous.ResponseWriter
+			}
 		default:
 			return func() {}
 		}
@@ -103,12 +171,22 @@ func StartStreamKeepAlive(c *gin.Context, interval time.Duration) func() {
 	if interval <= 0 {
 		interval = DefaultPingInterval
 	}
-	SetEventStreamHeaders(c)
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 120*time.Minute)
 	pingContext := c.Copy()
 	// 心跳使用原 writer，业务写入才会触发交接。
 	pingContext.Writer = c.Writer
-	writer := &streamKeepAliveWriter{ResponseWriter: c.Writer, cancel: cancel, done: make(chan struct{}), pingContext: pingContext}
+	writer := &streamKeepAliveWriter{
+		ResponseWriter: c.Writer,
+		ctx:            ctx,
+		cancel:         cancel,
+		done:           make(chan struct{}),
+		pingContext:    pingContext,
+	}
+	if hasPrior {
+		writer.businessCommitted.Store(priorCommitted)
+	} else if c.Writer.Written() {
+		writer.businessCommitted.Store(true)
+	}
 	c.Writer = writer
 	go writer.keepAlive(ctx, interval)
 	return writer.stop

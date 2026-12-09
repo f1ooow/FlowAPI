@@ -335,10 +335,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			// calls MarkCommitted, so written bytes remain the only truth for
 			// them — trusting IsCommitted() would replay a half-written SSE
 			// response onto the same connection.
-			responseCommitted := c.Writer.Written()
-			if relayInfo.IsStream && relayInfo.StreamStatus.GateEnabled() {
-				responseCommitted = relayInfo.StreamStatus.IsCommitted()
-			}
+			responseCommitted := helper.ResponseCommitted(c, relayInfo)
 			decision := service.ClassifyRelayRetry(c, newAPIError, responseCommitted)
 			terminalFailureAutoBanEligible = decision.AutoBanEligible
 			if !transparentFailover || !decision.Retryable {

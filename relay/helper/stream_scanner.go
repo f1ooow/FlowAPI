@@ -33,8 +33,9 @@ const (
 	// Without it, a connected client with a full TCP buffer (no server
 	// WriteTimeout) could hang the handler forever. StreamWriteBudget adds the
 	// time a client reading at streamMinClientRate needs for the data.
-	streamWriteTimeout  = 30 * time.Second
-	streamMinClientRate = 8 << 10 // bytes per second
+	streamWriteTimeout      = 30 * time.Second
+	streamMinClientRate     = 8 << 10 // bytes per second
+	streamMaxWriteCarryOver = 10 * time.Minute
 )
 
 func getScannerBufferSize() int {
@@ -81,9 +82,15 @@ type StreamWriteBudget struct {
 }
 
 // Deadline returns the write deadline for n more bytes written at now.
+// Prior carry-over is capped at streamMaxWriteCarryOver because a kernel socket
+// buffer cannot hold arbitrary megabytes of earlier writes; otherwise a fast
+// client that stalls after a large burst would defer write timeouts for hours.
 func (b *StreamWriteBudget) Deadline(now time.Time, n int) time.Time {
 	if b.drainBy.Before(now) {
 		b.drainBy = now
+	}
+	if maxCarry := now.Add(streamMaxWriteCarryOver); b.drainBy.After(maxCarry) {
+		b.drainBy = maxCarry
 	}
 	b.drainBy = b.drainBy.Add(time.Duration(n) * time.Second / streamMinClientRate)
 	return b.drainBy.Add(streamWriteTimeout)
@@ -230,9 +237,7 @@ func streamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	if !gateEnabled {
 		// Finish the request keepalive before changing headers. The scanner owns
 		// subsequent ping and data writes through its shared write mutex.
-		if writer, ok := c.Writer.(*streamKeepAliveWriter); ok {
-			writer.stop()
-		}
+		stopStreamKeepAlive(c)
 		copyCodexSSEHeaders(c, resp)
 		SetEventStreamHeaders(c)
 	}
@@ -350,9 +355,7 @@ func streamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		// scanner must stop.
 		commitBufferedStream := func() bool {
 			writeMutex.Lock()
-			if writer, ok := c.Writer.(*streamKeepAliveWriter); ok {
-				writer.stop()
-			}
+			stopStreamKeepAlive(c)
 			copyCodexSSEHeaders(c, resp)
 			SetEventStreamHeaders(c)
 			info.StreamStatus.MarkCommitted()

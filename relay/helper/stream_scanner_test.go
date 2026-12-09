@@ -1275,3 +1275,72 @@ func TestSetEventStreamHeadersBoundsStreamWritesByBudget(t *testing.T) {
 	assert.False(t, recorder.deadlines[0].Before(before.Add(streamWriteTimeout+450*time.Second)))
 	assert.Contains(t, recorder.Body.String(), "data: AAAA")
 }
+
+func TestStreamWriteBudget_CapsCarryOver(t *testing.T) {
+	start := time.Unix(1_800_000_000, 0)
+	var budget StreamWriteBudget
+	// Simulate 100 MiB delivered in 10s, then a stalled small write.
+	for i := 0; i < 100; i++ {
+		budget.Deadline(start.Add(time.Duration(i)*100*time.Millisecond), 1<<20)
+	}
+	stallAt := start.Add(10 * time.Second)
+	deadline := budget.Deadline(stallAt, 8<<10)
+	wantMax := stallAt.Add(streamMaxWriteCarryOver + time.Second + streamWriteTimeout)
+	assert.Equal(t, wantMax, deadline)
+}
+
+func TestStartStreamKeepAlive_DeferredHeadersAndResponseCommitted(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := &relaycommon.RelayInfo{IsStream: true}
+
+	stop := StartStreamKeepAlive(c, time.Hour)
+	defer stop()
+
+	// Before first ping: neither SSE headers nor response commitment are set.
+	assert.False(t, c.Writer.Written())
+	assert.False(t, ResponseCommitted(c, info))
+	assert.Empty(t, recorder.Header().Get("Content-Type"))
+	assert.Empty(t, recorder.Header().Get("Cache-Control"))
+	assert.Empty(t, recorder.Header().Get("Connection"))
+	assert.Empty(t, recorder.Header().Get("X-Accel-Buffering"))
+	stop()
+
+	// With fast keepalive ticks, `: PING\n\n` writes to the underlying writer
+	// and sets SSE headers, yet ResponseCommitted remains false so failover proceeds.
+	recorder2 := httptest.NewRecorder()
+	c2, _ := gin.CreateTestContext(recorder2)
+	c2.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	stop2 := StartStreamKeepAlive(c2, 2*time.Millisecond)
+	defer stop2()
+
+	require.Eventually(t, func() bool {
+		return c2.Writer.Written()
+	}, time.Second, time.Millisecond)
+
+	assert.False(t, ResponseCommitted(c2, info))
+	decision := service.ClassifyRelayRetry(c2, types.NewOpenAIError(errors.New("upstream 500"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError), ResponseCommitted(c2, info))
+	assert.True(t, decision.Retryable)
+	assert.True(t, decision.AutoBanEligible)
+	assert.Equal(t, "text/event-stream", c2.Writer.Header().Get("Content-Type"))
+
+	// Once real business output is written, ResponseCommitted becomes true.
+	require.NoError(t, StringData(c2, `{"type":"message_start"}`))
+	assert.True(t, ResponseCommitted(c2, info))
+}
+
+func TestStartStreamKeepAlive_HeaderAccessHasNoDataRace(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+		stop := StartStreamKeepAlive(c, time.Millisecond)
+		// Concurrently touch Header() through ResponseChunkData and direct Header().Set
+		// while keepalive pings may be firing in the background.
+		c.Writer.Header().Set("X-Test-Header", "1")
+		require.NoError(t, ResponseChunkData(c, dto.ResponsesStreamResponse{Type: "response.output_text.delta"}, `{"delta":"hi"}`))
+		stop()
+	}
+}
