@@ -1808,6 +1808,8 @@ func ManageMultiKeys(c *gin.Context) {
 			delete(channel.ChannelInfo.MultiKeyDisabledReason, keyIndex)
 		}
 
+		restoreMultiKeyChannelIfAvailable(channel)
+
 		err = channel.Update()
 		if err != nil {
 			common.ApiError(c, err)
@@ -1831,6 +1833,8 @@ func ManageMultiKeys(c *gin.Context) {
 		channel.ChannelInfo.MultiKeyStatusList = make(map[int]int)
 		channel.ChannelInfo.MultiKeyDisabledTime = make(map[int]int64)
 		channel.ChannelInfo.MultiKeyDisabledReason = make(map[int]string)
+
+		restoreMultiKeyChannelIfAvailable(channel)
 
 		err = channel.Update()
 		if err != nil {
@@ -2311,4 +2315,33 @@ func OllamaVersion(c *gin.Context) {
 			"version": version,
 		},
 	})
+}
+
+func hasEnabledMultiKey(channel *model.Channel) bool {
+	if channel == nil || !channel.ChannelInfo.IsMultiKey || channel.ChannelInfo.MultiKeySize <= 0 {
+		return false
+	}
+	for i := 0; i < channel.ChannelInfo.MultiKeySize; i++ {
+		if status, exists := channel.ChannelInfo.MultiKeyStatusList[i]; !exists || status == common.ChannelStatusEnabled {
+			return true
+		}
+	}
+	return false
+}
+
+func restoreMultiKeyChannelIfAvailable(channel *model.Channel) {
+	// Manual key disables and request-driven key failures both record the
+	// all-keys reason; any later manual channel disable replaces it.
+	disabled := channel.Status == common.ChannelStatusManuallyDisabled || channel.Status == common.ChannelStatusAutoDisabled
+	if !disabled || !hasEnabledMultiKey(channel) {
+		return
+	}
+	info := channel.GetOtherInfo()
+	if info["status_reason"] != "All keys are disabled" {
+		return
+	}
+	channel.Status = common.ChannelStatusEnabled
+	delete(info, "status_reason")
+	delete(info, "status_time")
+	channel.SetOtherInfo(info)
 }
