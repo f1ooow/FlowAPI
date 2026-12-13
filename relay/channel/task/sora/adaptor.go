@@ -22,6 +22,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
+	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
@@ -96,6 +97,9 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 	if a.kling4Protocol {
 		return a.validateKling4(c, info)
 	}
+	if a.isHappyWanRequest(c, info) {
+		return a.validateHappyWan(c, info)
+	}
 	if c.Request.URL.Path == dto.WanCreatePath {
 		return a.validateWan(c, info)
 	}
@@ -113,6 +117,11 @@ func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInf
 	if a.kling4Protocol {
 		req := c.MustGet("kling4_request").(*dto.Kling4Request)
 		return map[string]float64{"seconds": c.GetFloat64("kling4_billed_seconds"), "resolution": req.ResolutionRatio()}
+	}
+	if reqValue, ok := c.Get("happywan_request"); ok && reqValue != nil {
+		req := reqValue.(*dto.HappyWanRequest)
+		seconds := float64(req.ReservedOutputSeconds()) + c.GetFloat64(relaycommon.TaskInputVideoSecondsKey)
+		return map[string]float64{"seconds": seconds, "resolution": req.ResolutionRatio()}
 	}
 	if a.wanProtocol {
 		req := c.MustGet("wan_request").(*dto.WanRequest)
@@ -163,7 +172,11 @@ func (a *TaskAdaptor) BuildRequestURL(info *relaycommon.RelayInfo) (string, erro
 // BuildRequestHeader sets required headers.
 func (a *TaskAdaptor) BuildRequestHeader(c *gin.Context, req *http.Request, info *relaycommon.RelayInfo) error {
 	req.Header.Set("Authorization", "Bearer "+a.apiKey)
-	req.Header.Set("Content-Type", c.Request.Header.Get("Content-Type"))
+	if a.wanProtocol || a.kling4Protocol {
+		req.Header.Set("Content-Type", "application/json")
+	} else {
+		req.Header.Set("Content-Type", c.Request.Header.Get("Content-Type"))
+	}
 	return nil
 }
 
@@ -174,6 +187,9 @@ func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayIn
 		}
 		body, err := common.Marshal(c.MustGet("kling4_request").(*dto.Kling4Request))
 		return bytes.NewReader(body), err
+	}
+	if _, ok := c.Get("happywan_request"); ok {
+		return a.buildHappyWan(c, info)
 	}
 	if a.wanProtocol {
 		return a.buildWan(c, info)
@@ -267,6 +283,9 @@ func (a *TaskAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *rela
 	}
 	_ = resp.Body.Close()
 
+	if _, ok := c.Get("happywan_request"); ok {
+		return a.happyWanSubmitResponse(c, responseBody, info)
+	}
 	if a.wanProtocol {
 		return a.wanSubmitResponse(c, responseBody, info)
 	}
@@ -366,6 +385,16 @@ func (a *TaskAdaptor) ConvertToOpenAIVideo(task *model.Task) ([]byte, error) {
 	var err error
 	if data, err = sjson.SetBytes(data, "id", task.TaskID); err != nil {
 		return nil, errors.Wrap(err, "set id failed")
+	}
+	if gjson.GetBytes(data, "task_id").Exists() {
+		if data, err = sjson.SetBytes(data, "task_id", task.TaskID); err != nil {
+			return nil, errors.Wrap(err, "set task_id failed")
+		}
+	}
+	if task.Properties.OriginModelName != "" && dto.IsHappyWanModel(task.Properties.OriginModelName) {
+		if data, err = sjson.SetBytes(data, "model", task.Properties.OriginModelName); err != nil {
+			return nil, errors.Wrap(err, "set model failed")
+		}
 	}
 	return data, nil
 }

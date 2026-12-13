@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // videoProxyError returns a standardized OpenAI-style error response.
@@ -117,11 +118,20 @@ func proxyVideoTask(c *gin.Context, task *model.Task) {
 			return
 		}
 	case constant.ChannelTypeOpenAI, constant.ChannelTypeSora:
-		videoURL = fmt.Sprintf("%s/v1/videos/%s/content", baseURL, task.GetUpstreamTaskID())
-		req.Header.Set("Authorization", "Bearer "+channel.Key)
+		videoURL = fmt.Sprintf("%s/v1/videos/%s/content", strings.TrimRight(baseURL, "/"), task.GetUpstreamTaskID())
+		apiKey := task.PrivateData.Key
+		if apiKey == "" {
+			apiKey = channel.Key
+		}
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	case constant.ChannelTypeAli:
+		// Ali / DashScope tasks do not expose /v1/videos/{id}/content upstream;
+		// stream the signed result_url / output.video_url directly without an
+		// Authorization header so OSS signed URLs stay valid.
+		videoURL = resolveDirectTaskVideoURL(task)
 	default:
 		// Video URL is stored in PrivateData.ResultURL (fallback to FailReason for old data)
-		videoURL = task.GetResultURL()
+		videoURL = resolveDirectTaskVideoURL(task)
 	}
 
 	videoURL = strings.TrimSpace(videoURL)
@@ -218,4 +228,23 @@ func writeVideoDataURL(c *gin.Context, dataURL string) error {
 	c.Writer.WriteHeader(http.StatusOK)
 	_, err = c.Writer.Write(videoBytes)
 	return err
+}
+
+func resolveDirectTaskVideoURL(task *model.Task) string {
+	if task == nil {
+		return ""
+	}
+	selfSuffix := "/v1/videos/" + task.TaskID + "/content"
+	if resultURL := strings.TrimSpace(task.GetResultURL()); resultURL != "" && !strings.Contains(resultURL, selfSuffix) {
+		return resultURL
+	}
+	if len(task.Data) == 0 {
+		return ""
+	}
+	for _, path := range []string{"output.video_url", "result_url", "url", "metadata.video_url", "metadata.url"} {
+		if candidate := strings.TrimSpace(gjson.GetBytes(task.Data, path).String()); candidate != "" && !strings.Contains(candidate, selfSuffix) {
+			return candidate
+		}
+	}
+	return ""
 }

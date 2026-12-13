@@ -2,6 +2,7 @@ package helper
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -10,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -17,6 +19,7 @@ import (
 	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func modelPriceNotConfiguredError(modelName string, userId int) error {
@@ -309,10 +312,13 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, promptT
 		return hosttypes.PriceData{}, err
 	}
 
+	estimatedImageCount := estimateTieredPreConsumeImageCount(requestInput)
+
 	rawCost, trace, err := billingexpr.RunExprWithRequest(exprStr, billingexpr.TokenParams{
-		P:   float64(promptTokens),
-		C:   float64(estimatedCompletionTokens),
-		Len: float64(promptTokens),
+		P:          float64(promptTokens),
+		C:          float64(estimatedCompletionTokens),
+		Len:        float64(promptTokens),
+		ImageCount: estimatedImageCount,
 	}, requestInput)
 	if err != nil {
 		return hosttypes.PriceData{}, fmt.Errorf("model %s tiered expr run failed: %w", info.OriginModelName, err)
@@ -362,4 +368,22 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, promptT
 
 	info.PriceData = priceData
 	return priceData, nil
+}
+
+func estimateTieredPreConsumeImageCount(requestInput billingexpr.RequestInput) float64 {
+	if len(requestInput.Body) == 0 {
+		return 1
+	}
+	res := gjson.GetBytes(requestInput.Body, "n")
+	if !res.Exists() || res.Type != gjson.Number {
+		return 1
+	}
+	n := res.Float()
+	if math.IsNaN(n) || math.IsInf(n, 0) || n <= 1 {
+		return 1
+	}
+	if n > float64(dto.MaxImageN) {
+		return float64(dto.MaxImageN)
+	}
+	return n
 }

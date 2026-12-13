@@ -2,25 +2,29 @@ package ali
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
-	relaykitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relaykitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/samber/lo"
 
 	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
+	"github.com/tidwall/gjson"
 )
 
 // ============================
@@ -59,9 +63,10 @@ type AliVideoParameters struct {
 	Duration     int     `json:"duration,omitempty"`      // 时长: 3-10秒
 	PromptExtend *bool   `json:"prompt_extend,omitempty"` // 是否开启prompt智能改写
 	Watermark    *bool   `json:"watermark"`               // 是否添加水印；不带 omitempty：false 必须显式下发，否则 DashScope 按默认 true 打水印
-	Audio        *bool   `json:"audio,omitempty"`         // 是否添加音频（wan2.5）
-	Seed         *int    `json:"seed,omitempty"`          // 随机数种子
-	Ratio        *string `json:"ratio,omitempty"`         // happyhorse: 比例 "16:9" / "9:16" / "1:1" / ...
+	Audio        *bool   `json:"audio,omitempty"`         // 是否添加音频（wan2.5 / happywan）
+	Seed         *int64  `json:"seed,omitempty"`          // 随机数种子
+	Ratio        *string `json:"ratio,omitempty"`         // happyhorse / happywan: 比例 "16:9" / "9:16" / "adaptive" / ...
+	ShotType     string  `json:"shot_type,omitempty"`     // happywan: 镜头类型
 	AudioSetting *string `json:"audio_setting,omitempty"` // happyhorse-video-edit: "auto" / "origin"
 }
 
@@ -90,9 +95,32 @@ type AliVideoOutput struct {
 
 // AliUsage 使用统计
 type AliUsage struct {
-	Duration   relaykitdto.IntValue `json:"duration,omitempty"`
-	VideoCount relaykitdto.IntValue `json:"video_count,omitempty"`
-	SR         relaykitdto.IntValue `json:"SR,omitempty"`
+	Duration            json.RawMessage      `json:"duration,omitempty"`
+	OutputVideoDuration json.RawMessage      `json:"output_video_duration,omitempty"`
+	InputVideoDuration  json.RawMessage      `json:"input_video_duration,omitempty"`
+	VideoCount          relaykitdto.IntValue `json:"video_count,omitempty"`
+	SR                  relaykitdto.IntValue `json:"SR,omitempty"`
+}
+
+func parseAliUsageFloat(raw json.RawMessage) float64 {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return 0
+	}
+	var f float64
+	if err := common.Unmarshal(raw, &f); err == nil {
+		if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+			return 0
+		}
+		return f
+	}
+	var s string
+	if err := common.Unmarshal(raw, &s); err == nil {
+		if parsed, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) && parsed > 0 {
+			return parsed
+		}
+	}
+	return 0
 }
 
 type AliMetadata struct {
@@ -143,7 +171,95 @@ func (a *TaskAdaptor) UnknownStatusGraceSeconds() int64 {
 	return UnknownStatusGraceSeconds
 }
 
+func (a *TaskAdaptor) isHappyWanRequest(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if info != nil && dto.IsHappyWanModel(info.OriginModelName) {
+		return true
+	}
+	if c == nil || c.Request == nil {
+		return false
+	}
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return false
+	}
+	body, err := storage.Bytes()
+	if err != nil {
+		return false
+	}
+	return dto.IsHappyWanModel(strings.TrimSpace(gjson.GetBytes(body, "model").String()))
+}
+
+func (a *TaskAdaptor) validateHappyWan(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError {
+	if info.Action == constant.TaskActionRemix {
+		return service.TaskErrorWrapperLocal(fmt.Errorf("HappyWan does not support remix"), "invalid_request", http.StatusBadRequest)
+	}
+	isDashScope := c.Request.URL.Path == dto.WanCreatePath
+	if isDashScope && c.GetHeader("X-DashScope-Async") != "enable" {
+		return service.TaskErrorWrapperLocal(fmt.Errorf("X-DashScope-Async must be enable"), "invalid_request", http.StatusBadRequest)
+	}
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return service.TaskErrorWrapperLocal(err, "invalid_request", http.StatusBadRequest)
+	}
+	rawBody, err := storage.Bytes()
+	if err != nil {
+		return service.TaskErrorWrapperLocal(err, "invalid_request", http.StatusBadRequest)
+	}
+	req, err := dto.ParseHappyWanRequest(rawBody, isDashScope)
+	if err != nil {
+		return service.TaskErrorWrapperLocal(err, "invalid_request", http.StatusBadRequest)
+	}
+	if err := req.NormalizeAndValidate(dto.HappyWanTargetAli); err != nil {
+		return service.TaskErrorWrapperLocal(err, "invalid_request", http.StatusBadRequest)
+	}
+	billedVideoSeconds, err := service.ProbeHappyWanReferenceVideoSeconds(c.Request.Context(), req.Media)
+	if err != nil {
+		return service.TaskErrorWrapperLocal(err, "invalid_media", http.StatusBadRequest)
+	}
+	c.Set("happywan_request", req)
+	c.Set(relaycommon.TaskInputVideoSecondsKey, billedVideoSeconds)
+	info.Action = constant.TaskActionGenerate
+	return nil
+}
+
+func (a *TaskAdaptor) buildHappyWanAliRequest(info *relaycommon.RelayInfo, req *dto.HappyWanRequest) *AliVideoRequest {
+	upstreamModel := req.Model
+	if info != nil && info.IsModelMapped && info.UpstreamModelName != "" {
+		upstreamModel = info.UpstreamModelName
+	}
+	watermark := lo.ToPtr(false)
+	if req.Watermark != nil {
+		watermark = req.Watermark
+	}
+	media := make([]AliVideoMedia, 0, len(req.Media))
+	for _, m := range req.Media {
+		media = append(media, AliVideoMedia{Type: m.Type, URL: m.URL})
+	}
+	ratio := req.Ratio
+	return &AliVideoRequest{
+		Model: upstreamModel,
+		Input: AliVideoInput{
+			Prompt:         req.Prompt,
+			NegativePrompt: req.NegativePrompt,
+			Media:          media,
+		},
+		Parameters: &AliVideoParameters{
+			Resolution:   req.Resolution,
+			Ratio:        &ratio,
+			Duration:     req.Duration,
+			PromptExtend: req.PromptExtend,
+			ShotType:     req.ShotType,
+			Watermark:    watermark,
+			Seed:         req.Seed,
+			Audio:        req.Audio,
+		},
+	}
+}
+
 func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycommon.RelayInfo) (taskErr *dto.TaskError) {
+	if a.isHappyWanRequest(c, info) {
+		return a.validateHappyWan(c, info)
+	}
 	// ValidateMultipartDirect 负责解析并将原始 TaskSubmitReq 存入 context
 	if taskErr := relaycommon.ValidateMultipartDirect(c, info); taskErr != nil {
 		return taskErr
@@ -162,7 +278,7 @@ func (a *TaskAdaptor) BuildRequestURL(info *relaycommon.RelayInfo) (string, erro
 	if a.taskEndpointOverride != nil && strings.TrimSpace(a.taskEndpointOverride.SubmitPath) != "" {
 		return taskcommon.ResolveEndpointURL(a.baseURL, a.taskEndpointOverride.SubmitPath, nil)
 	}
-	return fmt.Sprintf("%s/api/v1/services/aigc/video-generation/video-synthesis", a.baseURL), nil
+	return fmt.Sprintf("%s/api/v1/services/aigc/video-generation/video-synthesis", strings.TrimRight(a.baseURL, "/")), nil
 }
 
 // BuildRequestHeader sets required headers for Ali API
@@ -174,6 +290,15 @@ func (a *TaskAdaptor) BuildRequestHeader(c *gin.Context, req *http.Request, info
 }
 
 func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayInfo) (io.Reader, error) {
+	if reqValue, ok := c.Get("happywan_request"); ok && reqValue != nil {
+		aliReq := a.buildHappyWanAliRequest(info, reqValue.(*dto.HappyWanRequest))
+		logger.LogJson(c, "ali happywan request body", aliReq)
+		bodyBytes, err := common.Marshal(aliReq)
+		if err != nil {
+			return nil, errors.Wrap(err, "marshal_ali_request_failed")
+		}
+		return bytes.NewReader(bodyBytes), nil
+	}
 	taskReq, err := relaycommon.GetTaskRequest(c)
 	if err != nil {
 		return nil, errors.Wrap(err, "get_task_request_failed")
@@ -533,6 +658,14 @@ func (a *TaskAdaptor) convertToAliRequest(info *relaycommon.RelayInfo, req relay
 // EstimateBilling 根据用户请求参数计算 OtherRatios（时长、分辨率等）。
 // 在 ValidateRequestAndSetAction 之后、价格计算之前调用。
 func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInfo) map[string]float64 {
+	if reqValue, ok := c.Get("happywan_request"); ok && reqValue != nil {
+		req := reqValue.(*dto.HappyWanRequest)
+		seconds := float64(req.ReservedOutputSeconds()) + c.GetFloat64(relaycommon.TaskInputVideoSecondsKey)
+		return map[string]float64{
+			"seconds":    seconds,
+			"resolution": req.ResolutionRatio(),
+		}
+	}
 	taskReq, err := relaycommon.GetTaskRequest(c)
 	if err != nil {
 		return nil
@@ -590,6 +723,15 @@ func (a *TaskAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *rela
 	if aliResp.Output.TaskID == "" {
 		taskErr = service.TaskErrorWrapper(fmt.Errorf("task_id is empty"), "invalid_response", http.StatusInternalServerError)
 		return
+	}
+
+	if c.Request != nil && c.Request.URL.Path == dto.WanCreatePath {
+		status := aliResp.Output.TaskStatus
+		if status == "" {
+			status = "PENDING"
+		}
+		c.JSON(http.StatusOK, dto.WanResponse{Output: dto.WanOutput{TaskID: info.PublicTaskID, TaskStatus: status}})
+		return aliResp.Output.TaskID, responseBody, nil
 	}
 
 	// 转换为 OpenAI 格式响应
@@ -663,6 +805,13 @@ func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, e
 		return nil, fmt.Errorf("Ali query error %s: %s", aliResp.Code, aliResp.Message)
 	}
 	taskResult := relaycommon.TaskInfo{Code: 0, TaskID: aliResp.Output.TaskID}
+	if aliResp.Usage != nil {
+		if d := parseAliUsageFloat(aliResp.Usage.OutputVideoDuration); d > 0 && d <= relaycommon.MaxTaskDurationSeconds {
+			taskResult.OutputVideoDuration = d
+		} else if d := parseAliUsageFloat(aliResp.Usage.Duration); d > 0 && d <= relaycommon.MaxTaskDurationSeconds {
+			taskResult.OutputVideoDuration = d
+		}
+	}
 
 	// 状态映射
 	switch aliResp.Output.TaskStatus {
@@ -709,6 +858,7 @@ func (a *TaskAdaptor) ConvertToOpenAIVideo(task *model.Task) ([]byte, error) {
 
 	openAIResp := relaykitdto.NewOpenAIVideo()
 	openAIResp.ID = task.TaskID
+	openAIResp.TaskID = task.TaskID
 	openAIResp.Status = convertAliStatus(aliResp.Output.TaskStatus)
 	openAIResp.Model = task.Properties.OriginModelName
 	openAIResp.SetProgressStr(task.Progress)
@@ -716,7 +866,14 @@ func (a *TaskAdaptor) ConvertToOpenAIVideo(task *model.Task) ([]byte, error) {
 	openAIResp.CompletedAt = task.UpdatedAt
 
 	// 设置视频URL（核心字段）
-	openAIResp.SetMetadata("url", aliResp.Output.VideoURL)
+	videoURL := aliResp.Output.VideoURL
+	if videoURL == "" {
+		videoURL = task.GetResultURL()
+	}
+	openAIResp.SetMetadata("url", videoURL)
+	if videoURL != "" {
+		openAIResp.SetMetadata("video_url", videoURL)
+	}
 
 	// 错误处理
 	if aliResp.Code != "" {

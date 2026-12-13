@@ -209,6 +209,9 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	if _, ok := c.Get("wan_request"); ok && !priceData.UsePrice {
 		return nil, service.TaskErrorWrapperLocal(fmt.Errorf("Wan requires an explicit per-second ModelPrice"), "model_price_error", http.StatusBadRequest)
 	}
+	if _, ok := c.Get("happywan_request"); ok && !priceData.UsePrice {
+		return nil, service.TaskErrorWrapperLocal(fmt.Errorf("HappyWan requires an explicit per-second ModelPrice"), "model_price_error", http.StatusBadRequest)
+	}
 	if _, ok := c.Get("kling4_request"); ok && (!priceData.UsePrice || common.StringsContains(constant.TaskPricePatches, modelName)) {
 		return nil, service.TaskErrorWrapperLocal(fmt.Errorf("Kling 4 requires a per-second ModelPrice without TASK_PRICE_PATCH"), "model_price_error", http.StatusBadRequest)
 	}
@@ -270,6 +273,12 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 			billingContext.BillingUnit = "output_seconds"
 			billingContext.PerCallBilling = false
 			billingContext.Resolution = req.Parameters.Resolution
+			billingContext.WanInputBilled = true
+		} else if reqValue, ok := c.Get("happywan_request"); ok && reqValue != nil {
+			req := reqValue.(*dto.HappyWanRequest)
+			billingContext.BillingUnit = "output_seconds"
+			billingContext.PerCallBilling = false
+			billingContext.Resolution = req.Resolution
 			billingContext.WanInputBilled = true
 		}
 		billingContext.InputVideoDuration = c.GetFloat64(relaycommon.TaskInputVideoSecondsKey)
@@ -540,7 +549,7 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 	}()
 
 	if strings.HasPrefix(c.Request.URL.Path, "/api/v1/tasks/") {
-		if !dto.IsWanModel(originTask.Properties.OriginModelName) {
+		if !dto.IsWanModel(originTask.Properties.OriginModelName) && !dto.IsHappyWanModel(originTask.Properties.OriginModelName) {
 			return nil, service.TaskErrorWrapperLocal(fmt.Errorf("not a Wan task"), "task_not_exist", 400)
 		}
 		out := dto.WanOutput{TaskID: originTask.TaskID, TaskStatus: "PENDING"}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting/system_setting"
@@ -130,6 +131,46 @@ func wanVideoTrackDuration(r io.ReadSeeker) (float64, error) {
 	return result, nil
 }
 
+// ProbeHappyWanReferenceVideoSeconds deduplicates reference_video inputs by
+// exact full URL string, probes each distinct clip once, and returns the sum
+// of each clip's ceiling seconds. Images, frames, and audio are never billed.
+func ProbeHappyWanReferenceVideoSeconds(ctx context.Context, media []dto.WanMedia) (float64, error) {
+	probed := make(map[string]bool)
+	var billed float64
+	for _, m := range media {
+		if m.Type != "reference_video" {
+			continue
+		}
+		if probed[m.URL] {
+			continue
+		}
+		probed[m.URL] = true
+		seconds, err := ProbeWanMediaDuration(ctx, m.URL, true)
+		if err != nil {
+			return 0, fmt.Errorf("cannot validate reference_video duration: %w", err)
+		}
+		billed += math.Ceil(seconds)
+		if billed > float64(relaycommon.MaxTaskDurationSeconds) {
+			return 0, fmt.Errorf("total reference_video duration exceeds %d seconds", relaycommon.MaxTaskDurationSeconds)
+		}
+	}
+	return billed, nil
+}
+
+func wanMaxOutputSeconds(modelName string) float64 {
+	if dto.IsHappyWanModel(modelName) {
+		return float64(dto.HappyWanMaxDuration)
+	}
+	return 30
+}
+
+func wanMaxInputSeconds(modelName string) float64 {
+	if dto.IsHappyWanModel(modelName) {
+		return float64(relaycommon.MaxTaskDurationSeconds)
+	}
+	return 30
+}
+
 // wanRequestedOutputSeconds recovers the requested output duration from the
 // submission snapshot. New snapshots reserve output plus reference seconds.
 func wanRequestedOutputSeconds(bc *model.TaskBillingContext) float64 {
@@ -137,7 +178,7 @@ func wanRequestedOutputSeconds(bc *model.TaskBillingContext) float64 {
 	if bc.WanInputBilled {
 		seconds -= bc.InputVideoDuration
 	}
-	if seconds <= 0 || seconds > 30 || math.IsNaN(seconds) {
+	if seconds <= 0 || seconds > wanMaxOutputSeconds(bc.OriginModelName) || math.IsNaN(seconds) {
 		return 0
 	}
 	return seconds
@@ -149,7 +190,7 @@ func wanRequestedOutputSeconds(bc *model.TaskBillingContext) float64 {
 // keep that formula so tasks in flight during rollout are never charged more.
 func wanActualQuotaChecked(task *model.Task) (int, *common.QuotaClamp) {
 	bc := task.PrivateData.BillingContext
-	if bc == nil || bc.BillingUnit != "output_seconds" || bc.OutputVideoDuration <= 0 || bc.OutputVideoDuration > 30 {
+	if bc == nil || bc.BillingUnit != "output_seconds" || bc.OutputVideoDuration <= 0 || bc.OutputVideoDuration > wanMaxOutputSeconds(bc.OriginModelName) {
 		return 0, nil
 	}
 	ratio := bc.GroupRatio
@@ -172,7 +213,7 @@ func wanActualQuotaChecked(task *model.Task) (int, *common.QuotaClamp) {
 			return common.QuotaRoundChecked(math.NaN())
 		}
 	}
-	if resolution <= 0 || math.IsNaN(resolution) || math.IsInf(resolution, 0) || inputSeconds > 30 {
+	if resolution <= 0 || math.IsNaN(resolution) || math.IsInf(resolution, 0) || inputSeconds > wanMaxInputSeconds(bc.OriginModelName) {
 		return common.QuotaRoundChecked(math.NaN())
 	}
 	value := decimal.NewFromFloat(bc.ModelPrice).Mul(decimal.NewFromFloat(ratio)).Mul(decimal.NewFromFloat(resolution)).

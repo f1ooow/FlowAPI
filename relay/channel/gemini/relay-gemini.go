@@ -2,6 +2,7 @@ package gemini
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -125,6 +126,117 @@ func buildUsageFromGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, r
 	}
 	attachEstimatedGeminiBillingUsage(usage)
 	return *usage
+}
+
+// geminiDeliveredImageCounter counts unique non-thought image parts actually
+// delivered by Gemini responses across either a single sync payload or multiple
+// SSE stream chunks.
+//
+// Keys include a per-chunk occurrence ordinal so multiple identical parts in
+// the same chunk are all counted, while cumulative or repeated SSE chunks that
+// re-emit an already delivered image are not double-counted.
+type geminiDeliveredImageCounter struct {
+	seen map[geminiDeliveredImageKey]struct{}
+}
+
+type geminiDeliveredImageKey struct {
+	candidateSlot int64
+	kind          string
+	mimeType      string
+	digest        [32]byte
+	occurrence    int
+}
+
+func isGeminiImageMimeType(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if mediaType, _, err := mime.ParseMediaType(trimmed); err == nil {
+		return strings.HasPrefix(strings.ToLower(mediaType), "image/")
+	}
+	return strings.HasPrefix(strings.ToLower(trimmed), "image/")
+}
+
+func geminiDeliveredImagePartFingerprint(part dto.GeminiPart) (kind string, mimeType string, digest [32]byte, ok bool) {
+	if part.Thought {
+		return "", "", [32]byte{}, false
+	}
+	if part.InlineData != nil {
+		data := strings.TrimSpace(part.InlineData.Data)
+		if data != "" && isGeminiImageMimeType(part.InlineData.MimeType) {
+			return "inline", strings.ToLower(strings.TrimSpace(part.InlineData.MimeType)), sha256.Sum256([]byte(data)), true
+		}
+	}
+	if part.FileData != nil {
+		uri := strings.TrimSpace(part.FileData.FileUri)
+		mimeStr := strings.TrimSpace(part.FileData.MimeType)
+		if uri != "" && (mimeStr == "" || isGeminiImageMimeType(mimeStr)) {
+			return "file", strings.ToLower(mimeStr), sha256.Sum256([]byte(uri)), true
+		}
+	}
+	return "", "", [32]byte{}, false
+}
+
+func (o *geminiDeliveredImageCounter) observe(response *dto.GeminiChatResponse) {
+	if response == nil {
+		return
+	}
+	if o.seen == nil {
+		o.seen = make(map[geminiDeliveredImageKey]struct{})
+	}
+	type baseKey struct {
+		candidateSlot int64
+		kind          string
+		mimeType      string
+		digest        [32]byte
+	}
+	chunkOcc := make(map[baseKey]int)
+	for i, candidate := range response.Candidates {
+		slot := candidate.Index
+		if slot == 0 {
+			slot = int64(i)
+		}
+		for _, part := range candidate.Content.Parts {
+			kind, mimeType, digest, ok := geminiDeliveredImagePartFingerprint(part)
+			if !ok {
+				continue
+			}
+			bk := baseKey{
+				candidateSlot: slot,
+				kind:          kind,
+				mimeType:      mimeType,
+				digest:        digest,
+			}
+			occ := chunkOcc[bk]
+			chunkOcc[bk] = occ + 1
+			o.seen[geminiDeliveredImageKey{
+				candidateSlot: slot,
+				kind:          kind,
+				mimeType:      mimeType,
+				digest:        digest,
+				occurrence:    occ,
+			}] = struct{}{}
+		}
+	}
+}
+
+func (o *geminiDeliveredImageCounter) count() int {
+	n := len(o.seen)
+	if n > dto.MaxImageN {
+		return dto.MaxImageN
+	}
+	return n
+}
+
+func recordGeminiDeliveredImages(info *relaycommon.RelayInfo, response *dto.GeminiChatResponse) {
+	if info == nil {
+		return
+	}
+	var counter geminiDeliveredImageCounter
+	counter.observe(response)
+	info.DeliveredImageCount = counter.count()
+	info.HasDeliveredImageCount = true
 }
 
 const (
@@ -265,6 +377,7 @@ func handleFinalStream(c *gin.Context, info *relaycommon.RelayInfo, resp *dto.Ch
 func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response, callback func(data string, geminiResponse *dto.GeminiChatResponse) bool) (*dto.Usage, *types.NewAPIError) {
 	var usage = &dto.Usage{}
 	var inlineOutput geminiInlineOutput
+	var deliveredImages geminiDeliveredImageCounter
 	var hasBillableUsageMetadata bool
 	responseText := strings.Builder{}
 
@@ -283,6 +396,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 
 		// 统计图片和音频输出
 		inlineOutput.observe(&geminiResponse)
+		deliveredImages.observe(&geminiResponse)
 		responseText.WriteString(geminiResponseUsageText(&geminiResponse))
 
 		// 更新使用量统计
@@ -313,6 +427,11 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		attachEstimatedGeminiBillingUsage(usage)
 	} else {
 		patchGeminiZeroCompletionUsage(c, info, usage, responseText.String(), inlineOutput)
+	}
+
+	if info != nil {
+		info.DeliveredImageCount = deliveredImages.count()
+		info.HasDeliveredImageCount = true
 	}
 
 	return usage, nil
@@ -457,6 +576,7 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 	markGeminiGoogleSearchCall(c, &geminiResponse)
+	recordGeminiDeliveredImages(info, &geminiResponse)
 	if len(geminiResponse.Candidates) == 0 {
 		usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)
 
