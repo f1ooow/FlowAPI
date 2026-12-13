@@ -45,6 +45,7 @@ Powered by [expr-lang/expr](https://github.com/expr-lang/expr). Expressions are 
 | `c` | 输出 token 数。**自动排除**表达式中单独计价的子类别（见下方说明） |
 | `img_o` | 图片输出 token 数 |
 | `ao` | 音频输出 token 数 |
+| `image_count` | 响应实际交付的非思考图片 part 数量（预扣阶段按 `max(1, param("n") ?? 1)` 估算） |
 
 #### `p` 和 `c` 的自动排除机制
 

@@ -142,7 +142,10 @@ func classifyStreamFrame(protocol StreamProtocol, data string) streamFrameVerdic
 		}
 		if streamAnyPathNonEmpty(payload,
 			"candidates.#.content.parts.#.text", "candidates.#.content.parts.#.inlineData.data",
-			"candidates.#.content.parts.#.fileData.fileUri", "candidates.#.content.parts.#.functionCall.name",
+			"candidates.#.content.parts.#.inline_data.data",
+			"candidates.#.content.parts.#.fileData.fileUri", "candidates.#.content.parts.#.fileData.file_uri",
+			"candidates.#.content.parts.#.file_data.fileUri", "candidates.#.content.parts.#.file_data.file_uri",
+			"candidates.#.content.parts.#.functionCall.name",
 			"candidates.#.content.parts.#.functionResponse.name", "candidates.#.content.parts.#.executableCode.code",
 			"candidates.#.content.parts.#.codeExecutionResult.output") {
 			return streamFrameContent

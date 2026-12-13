@@ -24,8 +24,9 @@ type TokenParams struct {
 	CC1h float64 // cache creation tokens — 1-hour TTL (Claude only)
 	Img  float64 // image input tokens
 	ImgO float64 // image output tokens
-	AI   float64 // audio input tokens
-	AO   float64 // audio output tokens
+	AI         float64 // audio input tokens
+	AO         float64 // audio output tokens
+	ImageCount float64 // delivered non-thought image parts
 }
 
 // RequestRuleTrace describes one request-dependent multiplier detected at compile time.

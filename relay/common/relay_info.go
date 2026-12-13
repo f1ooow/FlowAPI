@@ -168,6 +168,12 @@ type RelayInfo struct {
 	TieredBillingSnapshot *billingexpr.BillingSnapshot
 	BillingRequestInput   *billingexpr.RequestInput
 
+	// DeliveredImageCount records non-thought image parts actually delivered in
+	// the upstream response. HasDeliveredImageCount distinguishes an observed 0
+	// from non-image paths where no image counting occurred.
+	DeliveredImageCount    int
+	HasDeliveredImageCount bool
+
 	Request dto.Request
 
 	// RequestConversionChain records request format conversions in order, e.g.
