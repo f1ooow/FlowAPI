@@ -14,9 +14,142 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relaykitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
+
+func (a *TaskAdaptor) isHappyWanRequest(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if info != nil && dto.IsHappyWanModel(info.OriginModelName) {
+		return true
+	}
+	if c == nil || c.Request == nil {
+		return false
+	}
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return false
+	}
+	body, err := storage.Bytes()
+	if err != nil {
+		return false
+	}
+	return dto.IsHappyWanModel(strings.TrimSpace(gjson.GetBytes(body, "model").String()))
+}
+
+func (a *TaskAdaptor) validateHappyWan(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError {
+	if !a.wanProtocol {
+		return service.TaskErrorWrapperLocal(fmt.Errorf("selected channel has no Wan protocol profile"), "unsupported_channel_protocol", 400)
+	}
+	if info.Action == constant.TaskActionRemix {
+		return service.TaskErrorWrapperLocal(fmt.Errorf("HappyWan does not support remix"), "invalid_request", 400)
+	}
+	isDashScope := c.Request.URL.Path == dto.WanCreatePath
+	if !isDashScope && c.Request.URL.Path != "/v1/videos" {
+		return service.TaskErrorWrapperLocal(fmt.Errorf("HappyWan requires POST /v1/videos or DashScope video-synthesis"), "invalid_request", 400)
+	}
+	if isDashScope && c.GetHeader("X-DashScope-Async") != "enable" {
+		return service.TaskErrorWrapperLocal(fmt.Errorf("X-DashScope-Async must be enable"), "invalid_request", 400)
+	}
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return service.TaskErrorWrapperLocal(err, "invalid_request", 400)
+	}
+	rawBody, err := storage.Bytes()
+	if err != nil {
+		return service.TaskErrorWrapperLocal(err, "invalid_request", 400)
+	}
+	req, err := dto.ParseHappyWanRequest(rawBody, isDashScope)
+	if err != nil {
+		return service.TaskErrorWrapperLocal(err, "invalid_request", 400)
+	}
+	if err := req.NormalizeAndValidate(dto.HappyWanTargetRolldek); err != nil {
+		return service.TaskErrorWrapperLocal(err, "invalid_request", 400)
+	}
+	billedVideoSeconds, err := service.ProbeHappyWanReferenceVideoSeconds(c.Request.Context(), req.Media)
+	if err != nil {
+		return service.TaskErrorWrapperLocal(err, "invalid_media", 400)
+	}
+	c.Set("happywan_request", req)
+	c.Set(relaycommon.TaskInputVideoSecondsKey, billedVideoSeconds)
+	info.Action = constant.TaskActionGenerate
+	return nil
+}
+
+func (a *TaskAdaptor) buildHappyWan(c *gin.Context, info *relaycommon.RelayInfo) (io.Reader, error) {
+	req := c.MustGet("happywan_request").(*dto.HappyWanRequest)
+	upstreamModel := req.Model
+	if info.IsModelMapped && info.UpstreamModelName != "" {
+		upstreamModel = info.UpstreamModelName
+	}
+	info.UpstreamModelName = upstreamModel
+
+	watermark := false
+	if req.Watermark != nil {
+		watermark = *req.Watermark
+	}
+	body := map[string]any{
+		"model":        upstreamModel,
+		"prompt":       req.Prompt,
+		"seconds":      strconv.Itoa(req.Duration),
+		"size":         req.RolldekSize(),
+		"aspect_ratio": req.Ratio,
+		"watermark":    watermark,
+	}
+	if req.NegativePrompt != "" {
+		body["negative_prompt"] = req.NegativePrompt
+	}
+	if req.PromptExtend != nil {
+		body["prompt_extend"] = *req.PromptExtend
+	}
+	if req.Seed != nil {
+		body["seed"] = *req.Seed
+	}
+	if req.ShotType != "" {
+		body["shot_type"] = req.ShotType
+	}
+	if req.Audio != nil {
+		body["audio"] = *req.Audio
+	}
+	refImages, refVideos, refAudios := req.RolldekReferenceArrays()
+	if len(refImages) > 0 {
+		body["reference_images"] = refImages
+	}
+	if len(refVideos) > 0 {
+		body["reference_videos"] = refVideos
+	}
+	if len(refAudios) > 0 {
+		body["reference_audios"] = refAudios
+	}
+	data, err := common.Marshal(body)
+	return bytes.NewReader(data), err
+}
+
+func (a *TaskAdaptor) happyWanSubmitResponse(c *gin.Context, data []byte, info *relaycommon.RelayInfo) (string, []byte, *dto.TaskError) {
+	result, err := parseWanResult(data)
+	if err != nil {
+		return "", nil, service.TaskErrorWrapperLocal(err, "invalid_response", 502)
+	}
+	if result.TaskID == "" {
+		return "", nil, service.TaskErrorWrapperLocal(fmt.Errorf("missing upstream task ID"), "invalid_response", 502)
+	}
+	if c.Request.URL.Path == dto.WanCreatePath {
+		c.JSON(http.StatusOK, dto.WanResponse{Output: dto.WanOutput{TaskID: info.PublicTaskID, TaskStatus: "PENDING"}})
+		return result.TaskID, data, nil
+	}
+	openAIResp := relaykitdto.NewOpenAIVideo()
+	openAIResp.ID = info.PublicTaskID
+	openAIResp.TaskID = info.PublicTaskID
+	openAIResp.Model = info.OriginModelName
+	if openAIResp.Model == "" {
+		openAIResp.Model = c.GetString("model")
+	}
+	openAIResp.Status = relaykitdto.VideoStatusQueued
+	openAIResp.CreatedAt = common.GetTimestamp()
+	c.JSON(http.StatusOK, openAIResp)
+	return result.TaskID, data, nil
+}
 
 func (a *TaskAdaptor) validateWan(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError {
 	if !a.wanProtocol {
@@ -93,11 +226,13 @@ type wanResult struct {
 	ID          string `json:"id"`
 	TaskID      string `json:"task_id"`
 	Status      string `json:"status"`
+	URL         string `json:"url"`
 	VideoURL    string `json:"video_url"`
 	DownloadURL string `json:"download_url"`
 	ResultURL   string `json:"result_url"`
 	Metadata    struct {
-		URL string `json:"url"`
+		URL      string `json:"url"`
+		VideoURL string `json:"video_url"`
 	} `json:"metadata"`
 	Error struct {
 		Message string `json:"message"`
@@ -119,7 +254,7 @@ func parseWanResult(data []byte) (*relaycommon.TaskInfo, error) {
 		return nil, fmt.Errorf("Wan query error: %s %s", r.Error.Message, r.ErrorMessage)
 	}
 	result := &relaycommon.TaskInfo{TaskID: r.ID, OutputVideoDuration: r.Usage.OutputVideoDuration}
-	if result.OutputVideoDuration < 0 || result.OutputVideoDuration > 30 {
+	if result.OutputVideoDuration < 0 || result.OutputVideoDuration > float64(dto.HappyWanMaxDuration) {
 		result.OutputVideoDuration = 0
 	}
 	if result.TaskID == "" {
@@ -141,7 +276,7 @@ func parseWanResult(data []byte) (*relaycommon.TaskInfo, error) {
 	if result.Reason == "" {
 		result.Reason = r.ErrorMessage
 	}
-	for _, u := range []string{r.Metadata.URL, r.VideoURL, r.DownloadURL, r.ResultURL} {
+	for _, u := range []string{r.URL, r.ResultURL, r.Metadata.VideoURL, r.Metadata.URL, r.VideoURL, r.DownloadURL} {
 		if u != "" {
 			result.Url = u
 			break

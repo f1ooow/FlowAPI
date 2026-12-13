@@ -304,6 +304,9 @@ var defaultModelPrice = map[string]float64{
 	"veo-3.0-fast-generate-001":      0.15,
 	"veo-3.1-generate-preview":       0.4,
 	"veo-3.1-fast-generate-preview":  0.15,
+	"gemini-nano-banana-3":           0.90,
+	"happywan":                       0.60,
+	"happywan-prime":                 0.90,
 }
 
 var defaultAudioRatio = map[string]float64{

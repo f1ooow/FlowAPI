@@ -55,6 +55,17 @@
     "fixed": "request",
     "ratio": "characters"
   },
+  "gemini-nano-banana-3": {
+    "fixed": "images"
+  },
+  "happywan": {
+    "fixed": "seconds",
+    "task": true
+  },
+  "happywan-prime": {
+    "fixed": "seconds",
+    "task": true
+  },
   "happyhorse-1.0-i2v": {
     "fixed": "seconds",
     "task": true

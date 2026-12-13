@@ -16,6 +16,8 @@ var ModelList = []string{
 	"happyhorse-1.1-t2v",        // 文生视频
 	"happyhorse-1.1-i2v",        // 图生视频（首帧）
 	"happyhorse-1.1-r2v",        // 参考图生视频（1-9 张）
+	"happywan",                  // HappyWan 统一视频生成
+	"happywan-prime",            // HappyWan Prime 统一视频生成
 }
 
 var ChannelName = "ali"

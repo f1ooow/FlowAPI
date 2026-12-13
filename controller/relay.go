@@ -822,6 +822,12 @@ func RelayTask(c *gin.Context) {
 			task.PrivateData.BillingContext.PerCallBilling = false
 			task.PrivateData.BillingContext.Resolution = req.Parameters.Resolution
 			task.PrivateData.BillingContext.WanInputBilled = true
+		} else if reqValue, ok := c.Get("happywan_request"); ok && reqValue != nil {
+			req := reqValue.(*taskdto.HappyWanRequest)
+			task.PrivateData.BillingContext.BillingUnit = "output_seconds"
+			task.PrivateData.BillingContext.PerCallBilling = false
+			task.PrivateData.BillingContext.Resolution = req.Resolution
+			task.PrivateData.BillingContext.WanInputBilled = true
 		}
 		task.PrivateData.BillingContext.InputVideoDuration = c.GetFloat64(relaycommon.TaskInputVideoSecondsKey)
 		task.Quota = result.Quota

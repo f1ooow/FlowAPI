@@ -925,6 +925,7 @@ type RecordTaskBillingLogParams struct {
 	Group     string
 	Other     map[string]interface{}
 	NodeName  string // 任务发起节点；为空时回退当前节点
+	RequestId string // 提交请求的 x-oneapi-request-id；为空时自动生成
 }
 
 func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
@@ -952,6 +953,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 		TokenId:   params.TokenId,
 		Group:     params.Group,
 		Other:     common.MapToJsonStr(params.Other),
+		RequestId: params.RequestId,
 	}
 	if params.LogType == LogTypeConsume {
 		log.BaseQuota = consumeLogBaseQuota(params.Quota, params.Other)

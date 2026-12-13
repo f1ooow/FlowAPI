@@ -615,7 +615,12 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 
 	if bc := task.PrivateData.BillingContext; bc != nil && bc.BillingUnit == "output_seconds" && taskResult.Status == model.TaskStatusSuccess {
 		seconds := taskResult.OutputVideoDuration
-		if seconds <= 0 || math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds+bc.InputVideoDuration > 30 {
+		maxOutput := wanMaxOutputSeconds(bc.OriginModelName)
+		invalidDuration := seconds <= 0 || math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds > maxOutput
+		if !taskdto.IsHappyWanModel(bc.OriginModelName) && seconds+bc.InputVideoDuration > 30 {
+			invalidDuration = true
+		}
+		if invalidDuration {
 			// Rolldek does not report output duration. Settle the delivered video at
 			// the requested duration instead of downloading it or withholding it.
 			seconds = wanRequestedOutputSeconds(bc)
