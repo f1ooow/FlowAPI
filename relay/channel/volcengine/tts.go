@@ -22,7 +22,16 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const seedTTSV3SuccessCode = 20000000
+const (
+	seedTTSV3SuccessCode          = 20000000
+	seedTTSV3DefaultSampleRate    = 24000
+	seedTTSV3MinRate              = -50
+	seedTTSV3MaxRate              = 100
+	seedTTSV3MinEmotionScale      = 1
+	seedTTSV3MaxEmotionScale      = 5
+	seedTTSV3MinSilenceDurationMs = 0
+	seedTTSV3MaxSilenceDurationMs = 30000
+)
 
 type VolcengineSeedTTSV3Request struct {
 	User      VolcengineSeedTTSV3User      `json:"user"`
@@ -38,17 +47,38 @@ type VolcengineSeedTTSV3ReqParams struct {
 	Model       string                         `json:"model"`
 	Speaker     string                         `json:"speaker"`
 	AudioParams VolcengineSeedTTSV3AudioParams `json:"audio_params"`
+	Additions   string                         `json:"additions,omitempty"`
 }
 
 type VolcengineSeedTTSV3AudioParams struct {
 	Format         string `json:"format"`
 	SampleRate     int    `json:"sample_rate"`
 	EnableSubtitle bool   `json:"enable_subtitle"`
+	SpeechRate     *int   `json:"speech_rate,omitempty"`
+	LoudnessRate   *int   `json:"loudness_rate,omitempty"`
+	Emotion        string `json:"emotion,omitempty"`
+	EmotionScale   *int   `json:"emotion_scale,omitempty"`
+}
+
+type VolcengineSeedTTSV3Additions struct {
+	ContextTexts          []string `json:"context_texts,omitempty"`
+	SilenceDuration       *int     `json:"silence_duration,omitempty"`
+	ExplicitLanguage      string   `json:"explicit_language,omitempty"`
+	DisableMarkdownFilter *bool    `json:"disable_markdown_filter,omitempty"`
 }
 
 type VolcengineSeedTTSV3Metadata struct {
-	SubtitleEnable *bool  `json:"subtitle_enable,omitempty"`
-	SubtitleType   string `json:"subtitle_type,omitempty"`
+	SubtitleEnable        *bool    `json:"subtitle_enable,omitempty"`
+	SubtitleType          string   `json:"subtitle_type,omitempty"`
+	SpeechRate            *int     `json:"speech_rate,omitempty"`
+	LoudnessRate          *int     `json:"loudness_rate,omitempty"`
+	Emotion               string   `json:"emotion,omitempty"`
+	EmotionScale          *float64 `json:"emotion_scale,omitempty"`
+	SampleRate            *int     `json:"sample_rate,omitempty"`
+	SilenceDuration       *int     `json:"silence_duration,omitempty"`
+	ExplicitLanguage      string   `json:"explicit_language,omitempty"`
+	DisableMarkdownFilter *bool    `json:"disable_markdown_filter,omitempty"`
+	ContextTexts          []string `json:"context_texts,omitempty"`
 }
 
 type VolcengineSeedTTSV3Event struct {
@@ -77,12 +107,29 @@ type VolcengineSeedTTSSubtitleEnvelope struct {
 
 type VolcengineSeedTTSSubtitleBody struct {
 	Sentences []VolcengineSeedTTSSubtitleSentence `json:"sentences"`
+	Words     []VolcengineSeedTTSSubtitleWord     `json:"words,omitempty"`
 }
 
 type VolcengineSeedTTSSubtitleSentence struct {
 	Text      string `json:"text"`
 	StartTime int    `json:"start_time"`
 	EndTime   int    `json:"end_time"`
+}
+
+type VolcengineSeedTTSSubtitleWord struct {
+	Text      string `json:"text"`
+	StartTime int    `json:"start_time"`
+	EndTime   int    `json:"end_time"`
+}
+
+func clampInt(value, minVal, maxVal int) int {
+	if value < minVal {
+		return minVal
+	}
+	if value > maxVal {
+		return maxVal
+	}
+	return value
 }
 
 func isSeedTTSV3Model(model string) bool {
@@ -109,17 +156,98 @@ func convertSeedTTSV3AudioRequest(c *gin.Context, info *relaycommon.RelayInfo, r
 	c.Set(contextKeySeedTTSV3SubtitleEnabled, subtitleEnabled)
 	info.IsStream = false
 
+	sampleRate := seedTTSV3DefaultSampleRate
+	if metadata.SampleRate != nil {
+		switch *metadata.SampleRate {
+		case 8000, 16000, 22050, 24000, 32000, 44100, 48000:
+			sampleRate = *metadata.SampleRate
+		}
+	}
+
+	audioParams := VolcengineSeedTTSV3AudioParams{
+		Format:         encoding,
+		SampleRate:     sampleRate,
+		EnableSubtitle: subtitleEnabled,
+	}
+	if metadata.SpeechRate != nil {
+		rate := clampInt(*metadata.SpeechRate, seedTTSV3MinRate, seedTTSV3MaxRate)
+		audioParams.SpeechRate = &rate
+	} else if request.Speed != nil && !math.IsNaN(*request.Speed) && !math.IsInf(*request.Speed, 0) && *request.Speed > 0 {
+		var rate int
+		switch {
+		case *request.Speed <= 0.5:
+			rate = seedTTSV3MinRate
+		case *request.Speed >= 2.0:
+			rate = seedTTSV3MaxRate
+		default:
+			rate = clampInt(int(math.Round((*request.Speed-1.0)*100)), seedTTSV3MinRate, seedTTSV3MaxRate)
+		}
+		audioParams.SpeechRate = &rate
+	}
+	if metadata.LoudnessRate != nil {
+		rate := clampInt(*metadata.LoudnessRate, seedTTSV3MinRate, seedTTSV3MaxRate)
+		audioParams.LoudnessRate = &rate
+	}
+	if emotion := strings.TrimSpace(metadata.Emotion); emotion != "" {
+		audioParams.Emotion = emotion
+	}
+	if metadata.EmotionScale != nil && !math.IsNaN(*metadata.EmotionScale) && !math.IsInf(*metadata.EmotionScale, 0) && *metadata.EmotionScale > 0 {
+		var scale int
+		switch {
+		case *metadata.EmotionScale <= float64(seedTTSV3MinEmotionScale):
+			scale = seedTTSV3MinEmotionScale
+		case *metadata.EmotionScale >= float64(seedTTSV3MaxEmotionScale):
+			scale = seedTTSV3MaxEmotionScale
+		default:
+			scale = clampInt(int(math.Round(*metadata.EmotionScale)), seedTTSV3MinEmotionScale, seedTTSV3MaxEmotionScale)
+		}
+		audioParams.EmotionScale = &scale
+	}
+
+	additions := VolcengineSeedTTSV3Additions{}
+	var contextTexts []string
+	for _, item := range metadata.ContextTexts {
+		if trimmed := strings.TrimSpace(item); trimmed != "" {
+			contextTexts = append(contextTexts, trimmed)
+		}
+	}
+	if len(contextTexts) == 0 {
+		if instructions := strings.TrimSpace(request.Instructions); instructions != "" {
+			contextTexts = []string{instructions}
+		}
+	}
+	if len(contextTexts) > 0 {
+		additions.ContextTexts = contextTexts
+	}
+	if metadata.SilenceDuration != nil {
+		duration := clampInt(*metadata.SilenceDuration, seedTTSV3MinSilenceDurationMs, seedTTSV3MaxSilenceDurationMs)
+		additions.SilenceDuration = &duration
+	}
+	if explicitLang := strings.TrimSpace(metadata.ExplicitLanguage); explicitLang != "" {
+		additions.ExplicitLanguage = explicitLang
+	}
+	if metadata.DisableMarkdownFilter != nil {
+		val := *metadata.DisableMarkdownFilter
+		additions.DisableMarkdownFilter = &val
+	}
+
+	var additionsJSON string
+	if len(additions.ContextTexts) > 0 || additions.SilenceDuration != nil || additions.ExplicitLanguage != "" || additions.DisableMarkdownFilter != nil {
+		encodedAdditions, err := common.Marshal(additions)
+		if err != nil {
+			return nil, fmt.Errorf("error marshalling volcengine Seed-TTS additions: %w", err)
+		}
+		additionsJSON = string(encodedAdditions)
+	}
+
 	upstreamRequest := VolcengineSeedTTSV3Request{
 		User: VolcengineSeedTTSV3User{UID: "newapi-relay-user"},
 		ReqParams: VolcengineSeedTTSV3ReqParams{
-			Text:    request.Input,
-			Model:   "seed-tts-2.0-standard",
-			Speaker: request.Voice,
-			AudioParams: VolcengineSeedTTSV3AudioParams{
-				Format:         encoding,
-				SampleRate:     24000,
-				EnableSubtitle: subtitleEnabled,
-			},
+			Text:        request.Input,
+			Model:       "seed-tts-2.0-standard",
+			Speaker:     request.Voice,
+			AudioParams: audioParams,
+			Additions:   additionsJSON,
 		},
 	}
 	payload, err := common.Marshal(upstreamRequest)
@@ -321,6 +449,8 @@ func handleSeedTTSV3Response(c *gin.Context, resp *http.Response, info *relaycom
 	var audio bytes.Buffer
 	subtitles := make([]VolcengineSeedTTSSubtitleSentence, 0)
 	seenSubtitles := make(map[string]struct{})
+	var words []VolcengineSeedTTSSubtitleWord
+	seenWords := make(map[string]struct{})
 	completed := false
 	limited := &io.LimitedReader{R: resp.Body, N: (64 << 20) + 1}
 	scanner := bufio.NewScanner(limited)
@@ -390,6 +520,25 @@ func handleSeedTTSV3Response(c *gin.Context, resp *http.Response, info *relaycom
 					subtitles = append(subtitles, subtitle)
 				}
 			}
+			for _, w := range event.Sentence.Words {
+				wordText := strings.TrimSpace(w.Word)
+				if wordText == "" || math.IsNaN(w.StartTime) || math.IsNaN(w.EndTime) || w.StartTime < 0 || w.EndTime <= w.StartTime || w.EndTime > relaycommon.MaxTaskDurationSeconds {
+					continue
+				}
+				word := VolcengineSeedTTSSubtitleWord{
+					Text:      wordText,
+					StartTime: common.QuotaRound(w.StartTime * 1000),
+					EndTime:   common.QuotaRound(w.EndTime * 1000),
+				}
+				if word.EndTime <= word.StartTime {
+					continue
+				}
+				wordKey := fmt.Sprintf("%d:%d:%s", word.StartTime, word.EndTime, word.Text)
+				if _, exists := seenWords[wordKey]; !exists {
+					seenWords[wordKey] = struct{}{}
+					words = append(words, word)
+				}
+			}
 		}
 	}
 	if scanErr := scanner.Err(); scanErr != nil || limited.N == 0 {
@@ -413,6 +562,7 @@ func handleSeedTTSV3Response(c *gin.Context, resp *http.Response, info *relaycom
 			TraceID: traceID,
 			Subtitle: &VolcengineSeedTTSSubtitleBody{
 				Sentences: subtitles,
+				Words:     words,
 			},
 		}
 		body, marshalErr := common.Marshal(envelope)
